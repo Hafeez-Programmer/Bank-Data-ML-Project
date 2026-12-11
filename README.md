@@ -1,1 +1,1 @@
-IDS Bank Project ML models
+IDS Bank Project
