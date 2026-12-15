@@ -1,11 +1,14 @@
 import React, { useRef, useState } from 'react';
-import { UploadCloud, FileSpreadsheet, Play, Loader2, X } from 'lucide-react';
+import { UploadCloud, FileSpreadsheet, Play, Loader2, X, Trash2 } from 'lucide-react';
 import { DATASET_CONFIGS } from '../api/mlApiClient';
 
 export default function TestUploadForm({
   selectedDatasetId,
   onDatasetChange,
   onRunEvaluation,
+  onClearUploadedData,
+  hasUploadedResult,
+  backendOnline,
   isLoading,
 }) {
   const [selectedFile, setSelectedFile] = useState(null);
@@ -33,8 +36,25 @@ export default function TestUploadForm({
     handleFileValidation(file);
   };
 
+  const handleDeleteTestData = (e) => {
+    if (e) e.stopPropagation();
+    setSelectedFile(null);
+    setFileError('');
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+    if (onClearUploadedData) {
+      onClearUploadedData();
+    }
+  };
+
   const handleSubmit = (e) => {
     e.preventDefault();
+    if (!selectedFile) {
+      setFileError('Please select or drop a .csv test file before running evaluation.');
+      return;
+    }
+    setFileError('');
     onRunEvaluation(selectedDatasetId, selectedFile);
   };
 
@@ -44,11 +64,13 @@ export default function TestUploadForm({
         <div>
           <h2 className="card-title">Test Dataset Upload &amp; Model Evaluation</h2>
           <p className="card-subtitle">
-            Select a target dataset, confirm the pipeline model, and optionally drop a{' '}
-            <code>*_test.csv</code> file to simulate evaluation.
+            Select a target dataset, confirm the pipeline model, and upload a{' '}
+            <code>*_test.csv</code> file to run live FastAPI inference.
           </p>
         </div>
-        <span className="status-tag">Mock Inference Ready</span>
+        <span className={`status-tag ${backendOnline ? 'online' : 'offline'}`}>
+          {backendOnline ? 'FastAPI Live Inference' : 'Backend Offline'}
+        </span>
       </div>
 
       <form onSubmit={handleSubmit} className="upload-form-grid">
@@ -141,18 +163,15 @@ export default function TestUploadForm({
                 <div className="file-details">
                   <div className="file-name">{selectedFile.name}</div>
                   <div className="file-size">
-                    {(selectedFile.size / 1024).toFixed(1)} KB • Ready for evaluation
+                    {(selectedFile.size / 1024).toFixed(1)} KB •{' '}
+                    {hasUploadedResult ? 'Evaluated on backend' : 'Ready for evaluation'}
                   </div>
                 </div>
                 <button
                   type="button"
                   className="clear-file-btn"
                   title="Remove file"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setSelectedFile(null);
-                    if (fileInputRef.current) fileInputRef.current.value = '';
-                  }}
+                  onClick={handleDeleteTestData}
                 >
                   <X size={16} />
                 </button>
@@ -164,8 +183,7 @@ export default function TestUploadForm({
                   <strong>Click to browse</strong> or drag &amp; drop a <code>.csv</code> file
                 </div>
                 <div className="dropzone-hint">
-                  Or click &ldquo;Run Model Evaluation&rdquo; directly to preview with built-in dummy{' '}
-                  <code>{activeConfig.expectedTestFile}</code> data
+                  Upload <code>{activeConfig.expectedTestFile}</code> to run real model inference
                 </div>
               </div>
             )}
@@ -174,6 +192,17 @@ export default function TestUploadForm({
           {fileError && <p className="form-error">{fileError}</p>}
 
           <div className="submit-row">
+            {(selectedFile || hasUploadedResult) && (
+              <button
+                type="button"
+                className="delete-data-btn"
+                disabled={isLoading}
+                onClick={handleDeleteTestData}
+              >
+                <Trash2 size={16} />
+                <span>Delete Test Data &amp; Re-upload</span>
+              </button>
+            )}
             <button
               type="submit"
               className="primary-btn"

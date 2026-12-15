@@ -1,0 +1,446 @@
+"""Model loading and CSV inference service for all 3 IDS ML pipelines."""
+
+import io
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import joblib
+import numpy as np
+import pandas as pd
+import torch
+from fastapi import HTTPException
+from sklearn.metrics import accuracy_score, silhouette_score
+
+from app.config import BASE_DIR, MODEL_PATHS
+from app.services.metrics_service import compute_binary_metrics
+
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from ml_pipeline.train_fraud_cnn import (  # noqa: E402
+    CATEGORICAL_FEATURES as FRAUD_CAT_FEATURES,
+    NUMERIC_FEATURES as FRAUD_NUM_FEATURES,
+    Fraud1DCNN,
+    build_preprocessor as build_fraud_preprocessor,
+    load_and_engineer_features as load_fraud_features,
+    predict_probabilities as predict_fraud_probs,
+)
+
+
+EMP_LENGTH_MAP = {
+    "< 1 year": 0.0,
+    "1 year": 1.0,
+    "2 years": 2.0,
+    "3 years": 3.0,
+    "4 years": 4.0,
+    "5 years": 5.0,
+    "6 years": 6.0,
+    "7 years": 7.0,
+    "8 years": 8.0,
+    "9 years": 9.0,
+    "10+ years": 10.0,
+}
+
+RANDOM_STATE = 42
+
+
+def _read_clean_csv(file_bytes: bytes) -> pd.DataFrame:
+    """Parse uploaded CSV bytes, dropping trailing Unnamed columns and empty rows."""
+    try:
+        df = pd.read_csv(
+            io.BytesIO(file_bytes),
+            usecols=lambda col: not str(col).startswith("Unnamed"),
+            low_memory=False,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to parse CSV file: {exc}") from exc
+
+    df = df.dropna(how="all").copy()
+    if df.empty:
+        raise HTTPException(status_code=400, detail="Uploaded CSV contains no valid rows.")
+    return df
+
+
+def _parse_emp_length(series: pd.Series) -> pd.Series:
+    cleaned = series.astype(str).str.strip()
+    mapped = cleaned.map(EMP_LENGTH_MAP)
+    missing_mask = mapped.isna()
+    if missing_mask.any():
+        extracted = cleaned[missing_mask].str.extract(r"(\d+)")[0].astype(float)
+        mapped = mapped.where(~missing_mask, extracted)
+    return mapped
+
+
+class ModelRegistry:
+    """Holds pre-trained ML pipelines in memory for fast FastAPI inference."""
+
+    def __init__(self) -> None:
+        self.kmeans_pipeline: Any = None
+        self.dt_pipeline: Any = None
+        self.fraud_model: Fraud1DCNN | None = None
+        self.fraud_checkpoint: dict[str, Any] | None = None
+        self.fraud_preprocessor: Any = None
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def load_models(self) -> None:
+        """Load all available model artifacts from backend/saved_models/."""
+        if MODEL_PATHS["loan_clustering"].exists():
+            self.kmeans_pipeline = joblib.load(MODEL_PATHS["loan_clustering"])
+
+        if MODEL_PATHS["loan_supervised"].exists():
+            self.dt_pipeline = joblib.load(MODEL_PATHS["loan_supervised"])
+
+        if MODEL_PATHS["fraud_cnn"].exists():
+            checkpoint = torch.load(
+                MODEL_PATHS["fraud_cnn"], map_location=self.device, weights_only=False
+            )
+            num_features = int(checkpoint["num_features"])
+            model = Fraud1DCNN(num_features=num_features).to(self.device)
+            model.load_state_dict(checkpoint["model_state_dict"])
+            model.eval()
+            self.fraud_model = model
+            self.fraud_checkpoint = checkpoint
+
+            if MODEL_PATHS["fraud_cnn_preprocessor"].exists():
+                self.fraud_preprocessor = joblib.load(MODEL_PATHS["fraud_cnn_preprocessor"])
+
+    def loaded_model_names(self) -> list[str]:
+        loaded: list[str] = []
+        if self.kmeans_pipeline is not None:
+            loaded.append("loan_kmeans_pipeline.joblib")
+        if self.dt_pipeline is not None:
+            loaded.append("loan_decision_tree_pipeline.joblib")
+        if self.fraud_model is not None:
+            loaded.append("fraud_cnn_model.pt")
+        return loaded
+
+    def evaluate_clustering(self, file_bytes: bytes, filename: str) -> dict[str, Any]:
+        if self.kmeans_pipeline is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Clustering model not loaded. Run ml_pipeline/train_loan_clustering.py first.",
+            )
+
+        start = time.perf_counter()
+        df = _read_clean_csv(file_bytes)
+
+        required = {"home_ownership", "loan_amnt", "int_rate", "annual_inc", "term"}
+        missing = required - set(df.columns)
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Missing required columns for clustering: {sorted(missing)}",
+            )
+
+        df["home_ownership"] = df["home_ownership"].astype(str).str.strip().str.upper()
+        has_status = "loan_status" in df.columns
+        if has_status:
+            df["loan_status"] = df["loan_status"].astype(str).str.strip()
+        else:
+            df["loan_status"] = ""
+
+        df["term_months"] = df["term"].astype(str).str.extract(r"(\d+)")[0].astype(float)
+        for col in ("loan_amnt", "int_rate", "annual_inc"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+        df["mortgage_two_installments_pending"] = (
+            (df["home_ownership"] == "MORTGAGE") & (df["loan_status"] == "Charged Off")
+        ).astype(int)
+
+        feature_cols = [
+            "home_ownership",
+            "loan_amnt",
+            "int_rate",
+            "annual_inc",
+            "term_months",
+            "mortgage_two_installments_pending",
+        ]
+        X = df[feature_cols]
+        raw_clusters = self.kmeans_pipeline.predict(X)
+        y_true = df["mortgage_two_installments_pending"].to_numpy()
+
+        if has_status and accuracy_score(y_true, 1 - raw_clusters) > accuracy_score(y_true, raw_clusters):
+            y_pred = 1 - raw_clusters
+        else:
+            y_pred = raw_clusters
+
+        # Distance-based confidence score in (0, 1]
+        X_transformed = self.kmeans_pipeline.named_steps["preprocessor"].transform(X)
+        distances = self.kmeans_pipeline.named_steps["kmeans"].transform(X_transformed)
+        sorted_dist = np.sort(distances, axis=1)
+        confidences = 1.0 - (sorted_dist[:, 0] / (sorted_dist[:, 0] + sorted_dist[:, 1] + 1e-8))
+
+        sample_n = min(10_000, len(df))
+        rng = np.random.default_rng(RANDOM_STATE)
+        sample_idx = rng.choice(len(df), size=sample_n, replace=False)
+        sil = (
+            float(silhouette_score(X_transformed[sample_idx], y_pred[sample_idx]))
+            if len(np.unique(y_pred[sample_idx])) > 1
+            else 0.0
+        )
+
+        metrics, matrix = (
+            compute_binary_metrics(y_true, y_pred) if has_status else (None, None)
+        )
+
+        df["assigned_cluster"] = y_pred
+        total_rows = len(df)
+
+        cluster_meta = [
+            (0, "General Home Ownership (RENT / OWN / Paid)", "#2563eb"),
+            (1, "Mortgage + 2 Installments Pending", "#0d9488"),
+        ]
+        cluster_counts = []
+        for cid, label, color in cluster_meta:
+            sub = df[df["assigned_cluster"] == cid]
+            cnt = int(len(sub))
+            avg_amt = float(sub["loan_amnt"].mean()) if cnt > 0 and sub["loan_amnt"].notna().any() else 0.0
+            flags = int(sub["mortgage_two_installments_pending"].sum())
+            cluster_counts.append(
+                {
+                    "cluster": f"Cluster {cid}",
+                    "label": label,
+                    "count": cnt,
+                    "percentage": round((cnt / total_rows) * 100, 1) if total_rows else 0.0,
+                    "avg_loan_amount": round(avg_amt, 2),
+                    "pending_2yr_flags": flags,
+                    "color": color,
+                }
+            )
+
+        ct = pd.crosstab(df["home_ownership"], df["assigned_cluster"])
+        segment_profiles = []
+        for ownership, row in ct.iterrows():
+            segment_profiles.append(
+                {
+                    "ownership": str(ownership),
+                    "cluster0": int(row.get(0, 0)),
+                    "cluster1": int(row.get(1, 0)),
+                }
+            )
+
+        preview_rows = []
+        for idx in range(min(50, total_rows)):
+            r = df.iloc[idx]
+            pred_c = int(y_pred[idx])
+            is_flagged = int(r["mortgage_two_installments_pending"]) == 1
+            amt = r["loan_amnt"]
+            amt_str = f"${amt:,.0f}" if pd.notna(amt) else "N/A"
+            preview_rows.append(
+                {
+                    "row_id": idx + 1,
+                    "actual": int(y_true[idx]) if has_status else None,
+                    "predicted": pred_c,
+                    "label": f"Cluster {pred_c}",
+                    "confidence": round(float(confidences[idx]), 2),
+                    "home_ownership": str(r["home_ownership"]),
+                    "amount": amt_str,
+                    "flag": "2yr Pending" if is_flagged else "Normal",
+                }
+            )
+
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        return {
+            "dataset_name": "loan_data_unsupervised",
+            "model_used": "K-Means Clustering (2 Clusters)",
+            "task_type": "clustering",
+            "evaluated_file": filename,
+            "is_simulated": False,
+            "train_accuracy": 0.7391,
+            "summary": {
+                "total_test_records": total_rows,
+                "feature_count": len(feature_cols),
+                "processing_time_ms": elapsed_ms,
+            },
+            "metrics": metrics,
+            "confusion_matrix": matrix,
+            "silhouette_score": round(sil, 4),
+            "flagged_pending_installments_2yr": int(df["mortgage_two_installments_pending"].sum()),
+            "cluster_counts": cluster_counts,
+            "segment_profiles": segment_profiles,
+            "predictions_preview": preview_rows,
+        }
+
+    def evaluate_supervised(self, file_bytes: bytes, filename: str) -> dict[str, Any]:
+        if self.dt_pipeline is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Decision Tree model not loaded. Run ml_pipeline/train_loan_supervised.py first.",
+            )
+
+        start = time.perf_counter()
+        df = _read_clean_csv(file_bytes)
+
+        required = {"home_ownership", "loan_amnt", "int_rate", "annual_inc", "term", "emp_length"}
+        missing = required - set(df.columns)
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Missing required columns for Decision Tree: {sorted(missing)}",
+            )
+
+        df["home_ownership"] = df["home_ownership"].astype(str).str.strip().str.upper()
+        df["term_months"] = df["term"].astype(str).str.extract(r"(\d+)")[0].astype(float)
+        df["emp_length_years"] = _parse_emp_length(df["emp_length"])
+        for col in ("loan_amnt", "int_rate", "annual_inc"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+        has_target = "approved_status" in df.columns
+        if has_target:
+            df["approved_status"] = pd.to_numeric(df["approved_status"], errors="coerce")
+            df = df.dropna(subset=["approved_status"]).copy()
+            df["approved_status"] = df["approved_status"].astype(int)
+
+        feature_cols = [
+            "emp_length_years",
+            "annual_inc",
+            "loan_amnt",
+            "int_rate",
+            "term_months",
+            "home_ownership",
+        ]
+        X = df[feature_cols]
+        y_pred = self.dt_pipeline.predict(X)
+        y_prob = self.dt_pipeline.predict_proba(X)[:, 1]
+
+        metrics, matrix = (
+            compute_binary_metrics(df["approved_status"].to_numpy(), y_pred)
+            if has_target
+            else (None, None)
+        )
+
+        total_rows = len(df)
+        preview_rows = []
+        for idx in range(min(50, total_rows)):
+            r = df.iloc[idx]
+            pred_val = int(y_pred[idx])
+            prob_val = float(y_prob[idx])
+            conf = prob_val if pred_val == 1 else 1.0 - prob_val
+            amt = r["loan_amnt"]
+            preview_rows.append(
+                {
+                    "row_id": idx + 1,
+                    "actual": int(r["approved_status"]) if has_target else None,
+                    "predicted": pred_val,
+                    "label": "Approved" if pred_val == 1 else "Non-Approved",
+                    "confidence": round(conf, 2),
+                    "amount": f"${amt:,.0f}" if pd.notna(amt) else "N/A",
+                }
+            )
+
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        return {
+            "dataset_name": "loan_data_supervised",
+            "model_used": "Decision Tree Classifier",
+            "task_type": "classification",
+            "evaluated_file": filename,
+            "is_simulated": False,
+            "train_accuracy": 0.9906,
+            "summary": {
+                "total_test_records": total_rows,
+                "feature_count": len(feature_cols),
+                "processing_time_ms": elapsed_ms,
+            },
+            "metrics": metrics,
+            "confusion_matrix": matrix,
+            "predictions_preview": preview_rows,
+        }
+
+    def evaluate_fraud(self, file_bytes: bytes, filename: str) -> dict[str, Any]:
+        if self.fraud_model is None or self.fraud_checkpoint is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Fraud 1D-CNN model not loaded. Run ml_pipeline/train_fraud_cnn.py first.",
+            )
+
+        start = time.perf_counter()
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp:
+                tmp.write(file_bytes)
+                tmp_path = Path(tmp.name)
+
+            df = load_fraud_features(tmp_path)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Failed to process fraud CSV features: {exc}",
+            ) from exc
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                os.unlink(tmp_path)
+
+        feature_cols = FRAUD_NUM_FEATURES + FRAUD_CAT_FEATURES
+        X_df = df[feature_cols]
+
+        if self.fraud_preprocessor is not None:
+            X_mat = self.fraud_preprocessor.transform(X_df).astype(np.float32)
+        else:
+            preprocessor = build_fraud_preprocessor()
+            X_mat = preprocessor.fit_transform(X_df).astype(np.float32)
+
+        expected_features = int(self.fraud_checkpoint["num_features"])
+        if X_mat.shape[1] < expected_features:
+            pad_width = expected_features - X_mat.shape[1]
+            X_mat = np.pad(X_mat, ((0, 0), (0, pad_width)), mode="constant")
+        elif X_mat.shape[1] > expected_features:
+            X_mat = X_mat[:, :expected_features]
+
+        threshold = float(self.fraud_checkpoint.get("threshold", 0.5))
+        y_prob = predict_fraud_probs(self.fraud_model, X_mat, batch_size=2048, device=self.device)
+        y_pred = (y_prob >= threshold).astype(int)
+
+        target_col = next(
+            (c for c in ("is_fraud", "fraud_label", "Class", "class") if c in df.columns),
+            None,
+        )
+        metrics, matrix = (
+            compute_binary_metrics(df[target_col].to_numpy(dtype=int), y_pred)
+            if target_col is not None
+            else (None, None)
+        )
+
+        total_rows = len(df)
+        preview_rows = []
+        for idx in range(min(50, total_rows)):
+            r = df.iloc[idx]
+            pred_val = int(y_pred[idx])
+            prob_val = float(y_prob[idx])
+            conf = prob_val if pred_val == 1 else 1.0 - prob_val
+            amt = r.get("transaction_amount", 0.0)
+            preview_rows.append(
+                {
+                    "row_id": idx + 1,
+                    "actual": int(r[target_col]) if target_col is not None else None,
+                    "predicted": pred_val,
+                    "label": "Fraud" if pred_val == 1 else "Legitimate",
+                    "confidence": round(conf, 2),
+                    "amount": f"${float(amt):,.2f}" if pd.notna(amt) else "N/A",
+                }
+            )
+
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        return {
+            "dataset_name": "credit_card_fraud_detection",
+            "model_used": "1D-CNN (PyTorch Fraud Detector)",
+            "task_type": "classification",
+            "evaluated_file": filename,
+            "is_simulated": False,
+            "summary": {
+                "total_test_records": total_rows,
+                "feature_count": expected_features,
+                "processing_time_ms": elapsed_ms,
+            },
+            "metrics": metrics,
+            "confusion_matrix": matrix,
+            "predictions_preview": preview_rows,
+        }
+
+
+model_registry = ModelRegistry()

@@ -44,7 +44,8 @@ export default function KpiSummaryCards({ result }) {
           <div className="kpi-label">Execution Status</div>
           <div className="kpi-value">{summary.processing_time_ms} ms</div>
           <div className="kpi-meta">
-            <span className="status-dot-green" /> {model_used} • Simulated
+            <span className="status-dot-green" /> {model_used} •{' '}
+            {result.is_simulated ? 'Preview' : 'Live FastAPI'}
           </div>
         </div>
       </div>

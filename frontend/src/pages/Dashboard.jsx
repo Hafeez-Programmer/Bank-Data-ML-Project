@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Download, ChevronLeft, ChevronRight, CheckCircle2, Info } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Download, ChevronLeft, ChevronRight, CheckCircle2, Info, AlertCircle } from 'lucide-react';
 import Sidebar from '../components/Sidebar';
 import TestUploadForm from '../components/TestUploadForm';
 import KpiSummaryCards from '../components/KpiSummaryCards';
@@ -8,41 +8,61 @@ import ConfusionMatrix from '../components/ConfusionMatrix';
 import ClusterChart from '../components/ClusterChart';
 import {
   DATASET_CONFIGS,
-  DUMMY_RESPONSES,
-  runDummyEvaluation,
+  checkBackendHealth,
+  getPreviewPayload,
+  runModelEvaluation,
 } from '../api/mlApiClient';
 
 const ROWS_PER_PAGE = 5;
 
 export default function Dashboard() {
-  const [selectedDatasetId, setSelectedDatasetId] = useState('credit_card_fraud_detection');
+  const [selectedDatasetId, setSelectedDatasetId] = useState('loan_data_unsupervised');
   const [activeSection, setActiveSection] = useState('eval-accuracy');
-  const [result, setResult] = useState(() => ({
-    ...DUMMY_RESPONSES.credit_card_fraud_detection,
-    evaluated_file: 'credit_card_fraud_test.csv',
-    is_simulated: true,
-  }));
+  const [result, setResult] = useState(() => getPreviewPayload('loan_data_unsupervised'));
+  const [hasUploadedResult, setHasUploadedResult] = useState(false);
+  const [backendOnline, setBackendOnline] = useState(false);
+  const [apiError, setApiError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    checkBackendHealth()
+      .then(() => setBackendOnline(true))
+      .catch(() => setBackendOnline(false));
+  }, []);
 
   const activeConfig =
     DATASET_CONFIGS.find((d) => d.id === selectedDatasetId) || DATASET_CONFIGS[0];
 
-  const handleSelectDataset = async (datasetId) => {
+  const handleSelectDataset = (datasetId) => {
     setSelectedDatasetId(datasetId);
     setPage(1);
-    setIsLoading(true);
-    const res = await runDummyEvaluation(datasetId, null);
-    setResult(res);
-    setIsLoading(false);
+    setApiError('');
+    setHasUploadedResult(false);
+    setResult(getPreviewPayload(datasetId));
   };
 
   const handleRunEvaluation = async (datasetId, uploadedFile) => {
     setIsLoading(true);
+    setApiError('');
     setPage(1);
-    const res = await runDummyEvaluation(datasetId, uploadedFile);
-    setResult(res);
-    setIsLoading(false);
+    try {
+      const res = await runModelEvaluation(datasetId, uploadedFile);
+      setResult(res);
+      setHasUploadedResult(true);
+      setBackendOnline(true);
+    } catch (err) {
+      setApiError(err.message || 'Failed to evaluate uploaded test dataset.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleClearUploadedData = () => {
+    setHasUploadedResult(false);
+    setApiError('');
+    setPage(1);
+    setResult(getPreviewPayload(selectedDatasetId));
   };
 
   const handleSelectSection = (navId, sectionId) => {
@@ -111,6 +131,7 @@ export default function Dashboard() {
       <Sidebar
         activeDatasetId={selectedDatasetId}
         activeSection={activeSection}
+        backendOnline={backendOnline}
         onSelectDataset={handleSelectDataset}
         onSelectSection={handleSelectSection}
       />
@@ -125,17 +146,28 @@ export default function Dashboard() {
           </div>
           <div className="topbar-badges">
             <span className="pill-neutral">
-              <Info size={14} /> Frontend Preview (Dummy Data)
+              <Info size={14} />{' '}
+              {result?.is_simulated ? 'Preview Mode (Upload CSV for Live Run)' : 'Live FastAPI Inference'}
             </span>
           </div>
         </header>
 
         <div className="workspace-content">
+          {apiError && (
+            <div className="error-banner" role="alert">
+              <AlertCircle size={16} />
+              <span>{apiError}</span>
+            </div>
+          )}
+
           {/* Upload & Model Selector */}
           <TestUploadForm
             selectedDatasetId={selectedDatasetId}
             onDatasetChange={handleSelectDataset}
             onRunEvaluation={handleRunEvaluation}
+            onClearUploadedData={handleClearUploadedData}
+            hasUploadedResult={hasUploadedResult}
+            backendOnline={backendOnline}
             isLoading={isLoading}
           />
 
@@ -155,13 +187,76 @@ export default function Dashboard() {
             </div>
           </section>
 
+          {/* Large Train vs. Test Accuracy Banner */}
+          <section className="accuracy-hero-grid" aria-label="Train and Test Accuracy">
+            <div className="accuracy-hero-card train">
+              <div className="accuracy-hero-label">Train Accuracy</div>
+              <div className="accuracy-hero-value">
+                {typeof result?.train_accuracy === 'number'
+                  ? `${(result.train_accuracy * 100).toFixed(2)}%`
+                  : 'N/A'}
+              </div>
+              <div className="accuracy-hero-bar">
+                <div
+                  className="accuracy-hero-fill train"
+                  style={{
+                    width: `${
+                      typeof result?.train_accuracy === 'number'
+                        ? Math.min(100, result.train_accuracy * 100)
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="accuracy-hero-meta">
+                Fitted on training split • {activeConfig.modelName}
+              </div>
+            </div>
+
+            <div className="accuracy-hero-card test">
+              <div className="accuracy-hero-label">Test Accuracy</div>
+              <div className="accuracy-hero-value">
+                {typeof result?.metrics?.accuracy === 'number'
+                  ? `${(result.metrics.accuracy * 100).toFixed(2)}%`
+                  : 'N/A'}
+              </div>
+              <div className="accuracy-hero-bar">
+                <div
+                  className="accuracy-hero-fill test"
+                  style={{
+                    width: `${
+                      typeof result?.metrics?.accuracy === 'number'
+                        ? Math.min(100, result.metrics.accuracy * 100)
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="accuracy-hero-meta">
+                {result?.is_simulated ? 'Preview split' : 'Live uploaded test'}:{' '}
+                <code>{result?.evaluated_file}</code>
+              </div>
+            </div>
+          </section>
+
           {/* Top 3 KPI Summary Cards */}
           <KpiSummaryCards result={result} />
 
           {/* Evaluation Metrics & Matrix / Cluster Charts */}
           <section id="metrics-section">
             {result?.task_type === 'clustering' ? (
-              <ClusterChart result={result} />
+              <>
+                <ClusterChart result={result} />
+                {result?.metrics && (
+                  <div className="analytics-two-col" style={{ marginTop: '20px' }}>
+                    <MetricsGrid metrics={result.metrics} />
+                    <ConfusionMatrix
+                      matrix={result.confusion_matrix}
+                      datasetId={result.dataset_name}
+                    />
+                  </div>
+                )}
+              </>
             ) : (
               <div className="analytics-two-col">
                 <MetricsGrid metrics={result?.metrics} />

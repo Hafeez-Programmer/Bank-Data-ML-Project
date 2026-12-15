@@ -68,27 +68,40 @@ export default function ClusterChart({ result }) {
         </div>
 
         <div className="ownership-list">
-          {segment_profiles.map((seg) => {
-            const total = seg.cluster0 + seg.cluster1 + seg.cluster2;
-            const p0 = (seg.cluster0 / total) * 100;
-            const p1 = (seg.cluster1 / total) * 100;
-            const p2 = (seg.cluster2 / total) * 100;
+          {(segment_profiles || []).map((seg) => {
+            const c0 = seg.cluster0 || 0;
+            const c1 = seg.cluster1 || 0;
+            const c2 = seg.cluster2 || 0;
+            const hasC2 = typeof seg.cluster2 === 'number';
+            const total = c0 + c1 + c2 || 1;
+            const p0 = (c0 / total) * 100;
+            const p1 = (c1 / total) * 100;
+            const p2 = (c2 / total) * 100;
 
             return (
               <div key={seg.ownership} className="ownership-row">
                 <div className="ownership-head">
                   <span className="ownership-label">{seg.ownership}</span>
-                  <span className="ownership-total">{total.toLocaleString()} borrowers</span>
+                  <span className="ownership-total">{(c0 + c1 + c2).toLocaleString()} borrowers</span>
                 </div>
-                <div className="stacked-bar" title={`C0: ${seg.cluster0}, C1: ${seg.cluster1}, C2: ${seg.cluster2}`}>
+                <div
+                  className="stacked-bar"
+                  title={
+                    hasC2
+                      ? `C0: ${c0}, C1: ${c1}, C2: ${c2}`
+                      : `C0: ${c0}, C1: ${c1}`
+                  }
+                >
                   <div style={{ width: `${p0}%`, backgroundColor: '#2563eb' }} />
                   <div style={{ width: `${p1}%`, backgroundColor: '#0d9488' }} />
-                  <div style={{ width: `${p2}%`, backgroundColor: '#6366f1' }} />
+                  {hasC2 && <div style={{ width: `${p2}%`, backgroundColor: '#6366f1' }} />}
                 </div>
                 <div className="stacked-legend">
-                  <span><i style={{ background: '#2563eb' }} /> C0: {seg.cluster0}</span>
-                  <span><i style={{ background: '#0d9488' }} /> C1: {seg.cluster1}</span>
-                  <span><i style={{ background: '#6366f1' }} /> C2: {seg.cluster2}</span>
+                  <span><i style={{ background: '#2563eb' }} /> C0: {c0.toLocaleString()}</span>
+                  <span><i style={{ background: '#0d9488' }} /> C1: {c1.toLocaleString()}</span>
+                  {hasC2 && (
+                    <span><i style={{ background: '#6366f1' }} /> C2: {c2.toLocaleString()}</span>
+                  )}
                 </div>
               </div>
             );

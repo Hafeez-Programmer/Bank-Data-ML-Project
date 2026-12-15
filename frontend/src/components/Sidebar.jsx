@@ -46,7 +46,7 @@ const NAV_GROUPS = [
       },
       {
         id: 'model-knn',
-        label: 'KNN',
+        label: '1D-CNN',
         sublabel: 'Fraud Detection',
         icon: Network,
         datasetId: 'credit_card_fraud_detection',
@@ -58,6 +58,7 @@ const NAV_GROUPS = [
 export default function Sidebar({
   activeDatasetId,
   activeSection,
+  backendOnline,
   onSelectDataset,
   onSelectSection,
 }) {
@@ -114,11 +115,13 @@ export default function Sidebar({
 
       <div className="sidebar-footer">
         <div className="demo-pill">
-          <span className="demo-dot" />
-          <span>Dummy Data Mode</span>
+          <span className={`demo-dot ${backendOnline ? 'online' : ''}`} />
+          <span>{backendOnline ? 'FastAPI Connected' : 'Backend Offline'}</span>
         </div>
         <p className="sidebar-note">
-          Simulated offline inference payloads. No live FastAPI connection required.
+          {backendOnline
+            ? 'Live inference connected to FastAPI on port 8000.'
+            : 'Start uvicorn app.main:app to run live CSV inference.'}
         </p>
       </div>
     </aside>

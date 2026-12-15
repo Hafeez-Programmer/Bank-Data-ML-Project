@@ -1,23 +1,27 @@
 /**
- * Mock ML Inference Client (Dummy Data Only — No Backend API Integration)
- * Mirrors the FastAPI JSON response contracts from Stage 4 of the IDS Blueprint.
+ * ML Inference Client connected to the FastAPI backend.
+ * Keeps fallback preview payloads when no test CSV has been uploaded yet.
  */
+
+export const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
 
 export const DATASET_CONFIGS = [
   {
     id: 'credit_card_fraud_detection',
     label: 'Credit Card Fraud Detection',
     shortLabel: 'Fraud Detection',
-    modelKey: 'fraud-knn',
-    modelName: 'K-Nearest Neighbors (KNN)',
+    modelKey: 'fraud-cnn',
+    endpoint: '/api/v1/predict/fraud-cnn',
+    modelName: '1D-CNN (PyTorch Fraud Detector)',
     paradigm: 'Supervised Classification (Imbalanced Binary)',
     expectedTestFile: 'credit_card_fraud_test.csv',
     description:
-      'Detects fraudulent (1) vs. legitimate (0) transactions using StandardScaler + KNN (n_neighbors=5, weights=distance).',
+      'Detects fraudulent (1) vs. legitimate (0) transactions using behavioral feature engineering + 1D-CNN.',
     pipelineSteps: [
-      { stage: 'Dataset', detail: 'credit_card_fraud_train.csv (80%) / test.csv (20%)' },
-      { stage: 'Cleaning', detail: 'Stratified split preserving 0.17% fraud class ratio' },
-      { stage: 'Transformation', detail: 'StandardScaler on Amount & PCA components V1–V28' },
+      { stage: 'Dataset', detail: 'credit_card_fraud_detection_train_for_CNN.csv / test.csv' },
+      { stage: 'Cleaning', detail: 'Customer behavioral velocity & cross-country features' },
+      { stage: 'Transformation', detail: 'StandardScaler + OneHotEncoder -> Fraud1DCNN' },
     ],
   },
   {
@@ -25,15 +29,16 @@ export const DATASET_CONFIGS = [
     label: 'Loan Data Unsupervised',
     shortLabel: 'Loan Clustering',
     modelKey: 'loan-clustering',
-    modelName: 'K-Means Clustering',
+    endpoint: '/api/v1/predict/loan-clustering',
+    modelName: 'K-Means Clustering (2 Clusters)',
     paradigm: 'Unsupervised Segmentation',
     expectedTestFile: 'loan_unsupervised_test.csv',
     description:
-      'Segments borrowers into distinct risk & ownership clusters and flags accounts with two-year pending mortgage installments.',
+      'Segments borrowers into 2 clusters: General Home Ownership (RENT/OWN/Paid) vs. Mortgage with 2 Pending Installments.',
     pipelineSteps: [
-      { stage: 'Dataset', detail: 'loan_unsupervised_train.csv (80%) / test.csv (20%)' },
-      { stage: 'Cleaning', detail: 'Missing numeric imputation & installment history filter' },
-      { stage: 'Transformation', detail: 'OneHotEncoder (RENT, MORTGAGE, OWN) + StandardScaler' },
+      { stage: 'Dataset', detail: 'loan_data_unsupervised_train_for_cluster.csv / test.csv' },
+      { stage: 'Cleaning', detail: 'Drop empty rows/columns & parse numeric loan terms' },
+      { stage: 'Transformation', detail: 'OneHotEncoder (home_ownership) + StandardScaler + KMeans(k=2)' },
     ],
   },
   {
@@ -41,15 +46,16 @@ export const DATASET_CONFIGS = [
     label: 'Loan Data Supervised',
     shortLabel: 'Loan Approval',
     modelKey: 'loan-supervised',
+    endpoint: '/api/v1/predict/loan-supervised',
     modelName: 'Decision Tree Classifier',
     paradigm: 'Supervised Binary Classification',
     expectedTestFile: 'loan_supervised_test.csv',
     description:
-      'Predicts Approved (1) vs. Non-Approved (0) loan applications conditioned on employment length, income, and credit history.',
+      'Predicts Approved (1) vs. Non-Approved (0) loan applications conditioned on employment length, income, and loan terms.',
     pipelineSteps: [
-      { stage: 'Dataset', detail: 'loan_supervised_train.csv (80%) / test.csv (20%)' },
-      { stage: 'Cleaning', detail: 'Impute employment length & income; stratified split' },
-      { stage: 'Transformation', detail: 'Categorical encoding + DecisionTreeClassifier fit' },
+      { stage: 'Dataset', detail: 'loan_data_supervised_approved_train_for_DT.csv / test.csv' },
+      { stage: 'Cleaning', detail: 'Impute employment length & income; parse term months' },
+      { stage: 'Transformation', detail: 'OneHotEncoder + DecisionTreeClassifier fit' },
     ],
   },
 ];
@@ -57,8 +63,9 @@ export const DATASET_CONFIGS = [
 export const DUMMY_RESPONSES = {
   credit_card_fraud_detection: {
     dataset_name: 'credit_card_fraud_detection',
-    model_used: 'K-Nearest Neighbors (KNN)',
+    model_used: '1D-CNN (PyTorch Fraud Detector)',
     task_type: 'classification',
+    train_accuracy: null,
     summary: {
       total_test_records: 56962,
       feature_count: 30,
@@ -95,8 +102,22 @@ export const DUMMY_RESPONSES = {
 
   loan_data_unsupervised: {
     dataset_name: 'loan_data_unsupervised',
-    model_used: 'K-Means Clustering',
+    model_used: 'K-Means Clustering (2 Clusters)',
     task_type: 'clustering',
+    train_accuracy: 0.7391,
+    metrics: {
+      accuracy: 0.7391,
+      precision: 0.1889,
+      recall: 0.6041,
+      specificity: 0.7521,
+      f1_score: 0.2877,
+    },
+    confusion_matrix: {
+      tp: 47421,
+      fp: 203683,
+      fn: 31082,
+      tn: 617812,
+    },
     summary: {
       total_test_records: 4820,
       feature_count: 14,
@@ -156,6 +177,7 @@ export const DUMMY_RESPONSES = {
     dataset_name: 'loan_data_supervised',
     model_used: 'Decision Tree Classifier',
     task_type: 'classification',
+    train_accuracy: 0.9906,
     summary: {
       total_test_records: 1960,
       feature_count: 12,
@@ -190,18 +212,57 @@ export const DUMMY_RESPONSES = {
 };
 
 /**
- * Simulates running model evaluation locally using dummy data.
- * No network or API calls are made.
+ * Check FastAPI backend health and loaded model list.
  */
-export async function runDummyEvaluation(datasetId, uploadedFile = null) {
-  await new Promise((resolve) => setTimeout(resolve, 450));
+export async function checkBackendHealth() {
+  const res = await fetch(`${API_BASE_URL}/api/v1/health`);
+  if (!res.ok) {
+    throw new Error(`Health check failed (${res.status})`);
+  }
+  return res.json();
+}
 
+/**
+ * Upload a test CSV to the matching FastAPI inference endpoint and return evaluation results.
+ */
+export async function runModelEvaluation(datasetId, uploadedFile) {
+  if (!uploadedFile) {
+    throw new Error('Please upload a .csv test dataset file before running evaluation.');
+  }
+
+  const config = DATASET_CONFIGS.find((d) => d.id === datasetId) || DATASET_CONFIGS[0];
+  const formData = new FormData();
+  formData.append('file', uploadedFile);
+
+  const response = await fetch(`${API_BASE_URL}${config.endpoint}`, {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!response.ok) {
+    let message = `Backend error (${response.status})`;
+    try {
+      const errData = await response.json();
+      if (errData?.detail) message = errData.detail;
+    } catch {
+      // Ignore JSON parse errors on non-JSON responses
+    }
+    throw new Error(message);
+  }
+
+  return response.json();
+}
+
+/**
+ * Fallback preview payload used only before a real test CSV is uploaded.
+ */
+export function getPreviewPayload(datasetId) {
   const base = DUMMY_RESPONSES[datasetId] || DUMMY_RESPONSES.credit_card_fraud_detection;
   const config = DATASET_CONFIGS.find((d) => d.id === datasetId) || DATASET_CONFIGS[0];
 
   return {
     ...base,
-    evaluated_file: uploadedFile ? uploadedFile.name : config.expectedTestFile,
+    evaluated_file: `${config.expectedTestFile} (Preview)`,
     is_simulated: true,
   };
 }
