@@ -1,0 +1,158 @@
+{
+  "dataset_path": "C:\\Users\\MS COMPUTER\\OneDrive - Sindh Madressatul Islam University\\Desktop\\Bank-Data-ML-Project\\data\\train\\credit_card_fraud_detection_train_for_CNN.csv",
+  "total_records": 449999,
+  "unique_customers": 98843,
+  "train_rows": 305672,
+  "val_rows": 53850,
+  "test_rows": 90477,
+  "num_features": 63,
+  "thresholds": {
+    "train_amount_p90": 323.79,
+    "train_amount_p95": 463.62,
+    "positive_rate": 0.1051
+  },
+  "test_metrics": {
+    "threshold": 0.69,
+    "accuracy": 0.9711639422173591,
+    "precision": 0.8511161171411018,
+    "recall": 0.8779972536178303,
+    "specificity": 0.982051598568078,
+    "f1_score": 0.8643477356626631,
+    "roc_auc": 0.992585077169615,
+    "pr_auc": 0.9422125580022138,
+    "confusion_matrix": {
+      "tn": 79556,
+      "fp": 1454,
+      "fn": 1155,
+      "tp": 8312
+    },
+    "classification_report": "                precision    recall  f1-score   support\n\nLegitimate (0)     0.9857    0.9821    0.9839     81010\n     Fraud (1)     0.8511    0.8780    0.8643      9467\n\n      accuracy                         0.9712     90477\n     macro avg     0.9184    0.9300    0.9241     90477\n  weighted avg     0.9716    0.9712    0.9714     90477\n"
+  },
+  "unusual_pattern_summary": [
+    {
+      "pattern": "Cross-Country Location Shift",
+      "transactions": 61690,
+      "actual_fraud": 7413,
+      "cnn_detected": 6577,
+      "pattern_recall": 0.8872
+    },
+    {
+      "pattern": "Rapid Location Jump (<=48h)",
+      "transactions": 672,
+      "actual_fraud": 449,
+      "cnn_detected": 168,
+      "pattern_recall": 0.3742
+    },
+    {
+      "pattern": "High Amount (>= $323.79 or >=2.5x avg)",
+      "transactions": 17711,
+      "actual_fraud": 8992,
+      "cnn_detected": 8174,
+      "pattern_recall": 0.909
+    },
+    {
+      "pattern": "High-Risk Type & Category (Online/ATM + Risk)",
+      "transactions": 24181,
+      "actual_fraud": 3825,
+      "cnn_detected": 3283,
+      "pattern_recall": 0.8583
+    },
+    {
+      "pattern": "High Daily Velocity (>=11 tx/day)",
+      "transactions": 25504,
+      "actual_fraud": 4081,
+      "cnn_detected": 3569,
+      "pattern_recall": 0.8745
+    },
+    {
+      "pattern": "Late-Night Hours (00:00-04:59)",
+      "transactions": 18496,
+      "actual_fraud": 2902,
+      "cnn_detected": 2546,
+      "pattern_recall": 0.8773
+    }
+  ],
+  "sample_predictions": [
+    {
+      "transaction_id": "TXN0204653",
+      "customer_id": "CUST079573",
+      "country": "France",
+      "transaction_type": "POS",
+      "transaction_amount": 758.73,
+      "actual": 1,
+      "predicted": 1,
+      "fraud_prob": 1.0
+    },
+    {
+      "transaction_id": "TXN0288016",
+      "customer_id": "CUST099273",
+      "country": "USA",
+      "transaction_type": "POS",
+      "transaction_amount": 1889.19,
+      "actual": 1,
+      "predicted": 1,
+      "fraud_prob": 1.0
+    },
+    {
+      "transaction_id": "TXN0427943",
+      "customer_id": "CUST034437",
+      "country": "Singapore",
+      "transaction_type": "Online",
+      "transaction_amount": 1308.08,
+      "actual": 1,
+      "predicted": 1,
+      "fraud_prob": 1.0
+    },
+    {
+      "transaction_id": "TXN0241538",
+      "customer_id": "CUST076148",
+      "country": "Canada",
+      "transaction_type": "Online",
+      "transaction_amount": 1261.1,
+      "actual": 1,
+      "predicted": 1,
+      "fraud_prob": 1.0
+    },
+    {
+      "transaction_id": "TXN0281803",
+      "customer_id": "CUST094867",
+      "country": "Germany",
+      "transaction_type": "Online",
+      "transaction_amount": 1081.61,
+      "actual": 1,
+      "predicted": 1,
+      "fraud_prob": 1.0
+    },
+    {
+      "transaction_id": "TXN0158320",
+      "customer_id": "CUST052228",
+      "country": "France",
+      "transaction_type": "POS",
+      "transaction_amount": 1506.93,
+      "actual": 0,
+      "predicted": 1,
+      "fraud_prob": 1.0
+    },
+    {
+      "transaction_id": "TXN0308515",
+      "customer_id": "CUST048758",
+      "country": "USA",
+      "transaction_type": "Online",
+      "transaction_amount": 2426.6,
+      "actual": 0,
+      "predicted": 1,
+      "fraud_prob": 1.0
+    },
+    {
+      "transaction_id": "TXN0355034",
+      "customer_id": "CUST063466",
+      "country": "UK",
+      "transaction_type": "POS",
+      "transaction_amount": 943.7,
+      "actual": 1,
+      "predicted": 1,
+      "fraud_prob": 1.0
+    }
+  ],
+  "elapsed_seconds": 466.66
+}
