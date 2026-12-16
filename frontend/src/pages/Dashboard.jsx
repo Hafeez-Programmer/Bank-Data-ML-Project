@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, ChevronLeft, ChevronRight, CheckCircle2, Info, AlertCircle } from 'lucide-react';
+import { Download, ChevronLeft, ChevronRight, CheckCircle2, Info, AlertCircle, Layers, RotateCcw } from 'lucide-react';
 import Sidebar from '../components/Sidebar';
 import TestUploadForm from '../components/TestUploadForm';
 import KpiSummaryCards from '../components/KpiSummaryCards';
@@ -9,8 +9,9 @@ import ClusterChart from '../components/ClusterChart';
 import {
   DATASET_CONFIGS,
   checkBackendHealth,
-  getPreviewPayload,
-  runModelEvaluation,
+  fetchDatasetVersions,
+  resetDashboardAndDatasets,
+  trainFromRawDataset,
 } from '../api/mlApiClient';
 
 const ROWS_PER_PAGE = 5;
@@ -18,52 +19,100 @@ const ROWS_PER_PAGE = 5;
 export default function Dashboard() {
   const [selectedDatasetId, setSelectedDatasetId] = useState('loan_data_unsupervised');
   const [activeSection, setActiveSection] = useState('eval-accuracy');
-  const [result, setResult] = useState(() => getPreviewPayload('loan_data_unsupervised'));
-  const [hasUploadedResult, setHasUploadedResult] = useState(false);
+  const [versions, setVersions] = useState([]);
+  const [activeVersion, setActiveVersion] = useState(null);
+  const [result, setResult] = useState(null);
   const [backendOnline, setBackendOnline] = useState(false);
   const [apiError, setApiError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [page, setPage] = useState(1);
 
+  const loadVersionsForDataset = async (datasetId) => {
+    try {
+      const data = await fetchDatasetVersions(datasetId);
+      const list = data?.versions || [];
+      setVersions(list);
+      if (list.length > 0) {
+        const latest = list[list.length - 1];
+        setActiveVersion(latest.version);
+        setResult(latest);
+      } else {
+        setActiveVersion(null);
+        setResult(null);
+      }
+    } catch {
+      setVersions([]);
+      setActiveVersion(null);
+      setResult(null);
+    }
+  };
+
   useEffect(() => {
     checkBackendHealth()
-      .then(() => setBackendOnline(true))
+      .then(() => {
+        setBackendOnline(true);
+        loadVersionsForDataset(selectedDatasetId);
+      })
       .catch(() => setBackendOnline(false));
   }, []);
 
   const activeConfig =
     DATASET_CONFIGS.find((d) => d.id === selectedDatasetId) || DATASET_CONFIGS[0];
 
-  const handleSelectDataset = (datasetId) => {
+  const handleSelectDataset = async (datasetId) => {
     setSelectedDatasetId(datasetId);
     setPage(1);
     setApiError('');
-    setHasUploadedResult(false);
-    setResult(getPreviewPayload(datasetId));
+    await loadVersionsForDataset(datasetId);
   };
 
-  const handleRunEvaluation = async (datasetId, uploadedFile) => {
+  const handleRunTraining = async (datasetId, uploadedFile) => {
     setIsLoading(true);
     setApiError('');
     setPage(1);
     try {
-      const res = await runModelEvaluation(datasetId, uploadedFile);
+      const res = await trainFromRawDataset(datasetId, uploadedFile);
+      const list = res?.versions || [res];
+      setVersions(list);
+      setActiveVersion(res.version);
       setResult(res);
-      setHasUploadedResult(true);
       setBackendOnline(true);
+      return true;
     } catch (err) {
-      setApiError(err.message || 'Failed to evaluate uploaded test dataset.');
+      setApiError(err.message || 'Failed to split and train on uploaded raw dataset.');
+      return false;
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleClearUploadedData = () => {
-    setHasUploadedResult(false);
-    setApiError('');
+  const handleSelectVersion = (verObj) => {
+    setActiveVersion(verObj.version);
+    setResult(verObj);
     setPage(1);
-    setResult(getPreviewPayload(selectedDatasetId));
   };
+
+  const handleClearUploadedData = () => {
+    setApiError('');
+  };
+
+  const handleResetDashboard = async () => {
+    setIsLoading(true);
+    setApiError('');
+    try {
+      await resetDashboardAndDatasets();
+      setVersions([]);
+      setActiveVersion(null);
+      setResult(null);
+      setPage(1);
+    } catch (err) {
+      setApiError(err.message || 'Failed to reset datasets and dashboard.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const nextVersionLabel = `v${versions.length + 1}`;
 
   const handleSelectSection = (navId, sectionId) => {
     setActiveSection(navId);
@@ -147,8 +196,18 @@ export default function Dashboard() {
           <div className="topbar-badges">
             <span className="pill-neutral">
               <Info size={14} />{' '}
-              {result?.is_simulated ? 'Preview Mode (Upload CSV for Live Run)' : 'Live FastAPI Inference'}
+              {result ? `Trained (${result.version || 'Live'})` : 'Awaiting Dataset Upload'}
             </span>
+            <button
+              type="button"
+              className="reset-btn"
+              disabled={isLoading}
+              onClick={handleResetDashboard}
+              title="Remove all datasets from raw/train/test and reset dashboard"
+            >
+              <RotateCcw size={14} />
+              <span>Reset</span>
+            </button>
           </div>
         </header>
 
@@ -164,12 +223,103 @@ export default function Dashboard() {
           <TestUploadForm
             selectedDatasetId={selectedDatasetId}
             onDatasetChange={handleSelectDataset}
-            onRunEvaluation={handleRunEvaluation}
+            onRunTraining={handleRunTraining}
             onClearUploadedData={handleClearUploadedData}
-            hasUploadedResult={hasUploadedResult}
+            hasTrainedVersion={versions.length > 0}
+            nextVersionLabel={nextVersionLabel}
             backendOnline={backendOnline}
             isLoading={isLoading}
           />
+
+          {/* Version History & Comparison (v1, v2, ...) */}
+          {versions.length > 0 && (
+            <section className="card version-card" aria-label="Model Versions">
+              <div className="card-header">
+                <div>
+                  <h3 className="card-title">
+                    <Layers size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    Trained Dataset Versions ({versions.length})
+                  </h3>
+                  <p className="card-subtitle">
+                    Click a version (<code>v1</code>, <code>v2</code>, ...) to inspect its
+                    train/test accuracy, confusion matrix, and predictions.
+                  </p>
+                </div>
+                <div className="version-tabs">
+                  {versions.map((v) => (
+                    <button
+                      key={v.version}
+                      type="button"
+                      className={`version-pill ${activeVersion === v.version ? 'active' : ''}`}
+                      onClick={() => handleSelectVersion(v)}
+                    >
+                      {v.version}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="table-wrap">
+                <table className="predictions-table version-table">
+                  <thead>
+                    <tr>
+                      <th>Version</th>
+                      <th>Raw Dataset</th>
+                      <th>Train / Test Rows</th>
+                      <th>Train Accuracy</th>
+                      <th>Test Accuracy</th>
+                      <th>Precision</th>
+                      <th>Recall</th>
+                      <th>F1-Score</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {versions.map((v) => (
+                      <tr
+                        key={v.version}
+                        className={activeVersion === v.version ? 'active-version-row' : ''}
+                        onClick={() => handleSelectVersion(v)}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <td>
+                          <span className="badge badge-info">{v.version}</span>
+                        </td>
+                        <td className="mono">{v.raw_file}</td>
+                        <td className="mono">
+                          {(v.train_rows ?? 0).toLocaleString()} / {(v.test_rows ?? 0).toLocaleString()}
+                        </td>
+                        <td className="mono">
+                          {typeof v.train_accuracy === 'number'
+                            ? `${(v.train_accuracy * 100).toFixed(2)}%`
+                            : 'N/A'}
+                        </td>
+                        <td className="mono">
+                          {typeof v.metrics?.accuracy === 'number'
+                            ? `${(v.metrics.accuracy * 100).toFixed(2)}%`
+                            : 'N/A'}
+                        </td>
+                        <td className="mono">
+                          {typeof v.metrics?.precision === 'number'
+                            ? `${(v.metrics.precision * 100).toFixed(2)}%`
+                            : 'N/A'}
+                        </td>
+                        <td className="mono">
+                          {typeof v.metrics?.recall === 'number'
+                            ? `${(v.metrics.recall * 100).toFixed(2)}%`
+                            : 'N/A'}
+                        </td>
+                        <td className="mono">
+                          {typeof v.metrics?.f1_score === 'number'
+                            ? `${(v.metrics.f1_score * 100).toFixed(2)}%`
+                            : 'N/A'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
 
           {/* Data Pipeline Strip */}
           <section id="pipeline-section" className="card pipeline-strip">
@@ -187,89 +337,98 @@ export default function Dashboard() {
             </div>
           </section>
 
-          {/* Large Train vs. Test Accuracy Banner */}
-          <section className="accuracy-hero-grid" aria-label="Train and Test Accuracy">
-            <div className="accuracy-hero-card train">
-              <div className="accuracy-hero-label">Train Accuracy</div>
-              <div className="accuracy-hero-value">
-                {typeof result?.train_accuracy === 'number'
-                  ? `${(result.train_accuracy * 100).toFixed(2)}%`
-                  : 'N/A'}
-              </div>
-              <div className="accuracy-hero-bar">
-                <div
-                  className="accuracy-hero-fill train"
-                  style={{
-                    width: `${
-                      typeof result?.train_accuracy === 'number'
-                        ? Math.min(100, result.train_accuracy * 100)
-                        : 0
-                    }%`,
-                  }}
-                />
-              </div>
-              <div className="accuracy-hero-meta">
-                Fitted on training split • {activeConfig.modelName}
-              </div>
-            </div>
+          {!result ? (
+            <section className="card empty-metrics-card" aria-label="No Dataset Uploaded">
+              <h3 className="card-title">No Dataset Available</h3>
+              <p className="card-subtitle" style={{ marginTop: 6 }}>
+                Upload a raw <code>.csv</code> dataset above and click{' '}
+                <strong>Split &amp; Train Model (v1)</strong> to run training and view metrics.
+              </p>
+            </section>
+          ) : (
+            <>
+              {/* Large Train vs. Test Accuracy Banner */}
+              <section className="accuracy-hero-grid" aria-label="Train and Test Accuracy">
+                <div className="accuracy-hero-card train">
+                  <div className="accuracy-hero-label">Train Accuracy</div>
+                  <div className="accuracy-hero-value">
+                    {typeof result?.train_accuracy === 'number'
+                      ? `${(result.train_accuracy * 100).toFixed(2)}%`
+                      : 'N/A'}
+                  </div>
+                  <div className="accuracy-hero-bar">
+                    <div
+                      className="accuracy-hero-fill train"
+                      style={{
+                        width: `${
+                          typeof result?.train_accuracy === 'number'
+                            ? Math.min(100, result.train_accuracy * 100)
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  <div className="accuracy-hero-meta">
+                    Fitted on training split • {activeConfig.modelName}
+                  </div>
+                </div>
 
-            <div className="accuracy-hero-card test">
-              <div className="accuracy-hero-label">Test Accuracy</div>
-              <div className="accuracy-hero-value">
-                {typeof result?.metrics?.accuracy === 'number'
-                  ? `${(result.metrics.accuracy * 100).toFixed(2)}%`
-                  : 'N/A'}
-              </div>
-              <div className="accuracy-hero-bar">
-                <div
-                  className="accuracy-hero-fill test"
-                  style={{
-                    width: `${
-                      typeof result?.metrics?.accuracy === 'number'
-                        ? Math.min(100, result.metrics.accuracy * 100)
-                        : 0
-                    }%`,
-                  }}
-                />
-              </div>
-              <div className="accuracy-hero-meta">
-                {result?.is_simulated ? 'Preview split' : 'Live uploaded test'}:{' '}
-                <code>{result?.evaluated_file}</code>
-              </div>
-            </div>
-          </section>
+                <div className="accuracy-hero-card test">
+                  <div className="accuracy-hero-label">Test Accuracy</div>
+                  <div className="accuracy-hero-value">
+                    {typeof result?.metrics?.accuracy === 'number'
+                      ? `${(result.metrics.accuracy * 100).toFixed(2)}%`
+                      : 'N/A'}
+                  </div>
+                  <div className="accuracy-hero-bar">
+                    <div
+                      className="accuracy-hero-fill test"
+                      style={{
+                        width: `${
+                          typeof result?.metrics?.accuracy === 'number'
+                            ? Math.min(100, result.metrics.accuracy * 100)
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  <div className="accuracy-hero-meta">
+                    Evaluated test split: <code>{result?.evaluated_file}</code>
+                  </div>
+                </div>
+              </section>
 
-          {/* Top 3 KPI Summary Cards */}
-          <KpiSummaryCards result={result} />
+              {/* Top 3 KPI Summary Cards */}
+              <KpiSummaryCards result={result} />
 
-          {/* Evaluation Metrics & Matrix / Cluster Charts */}
-          <section id="metrics-section">
-            {result?.task_type === 'clustering' ? (
-              <>
-                <ClusterChart result={result} />
-                {result?.metrics && (
-                  <div className="analytics-two-col" style={{ marginTop: '20px' }}>
-                    <MetricsGrid metrics={result.metrics} />
+              {/* Evaluation Metrics & Matrix / Cluster Charts */}
+              <section id="metrics-section">
+                {result?.task_type === 'clustering' ? (
+                  <>
+                    <ClusterChart result={result} />
+                    {result?.metrics && (
+                      <div className="analytics-two-col" style={{ marginTop: '20px' }}>
+                        <MetricsGrid metrics={result.metrics} />
+                        <ConfusionMatrix
+                          matrix={result.confusion_matrix}
+                          datasetId={result.dataset_name}
+                        />
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="analytics-two-col">
+                    <MetricsGrid metrics={result?.metrics} />
                     <ConfusionMatrix
-                      matrix={result.confusion_matrix}
-                      datasetId={result.dataset_name}
+                      matrix={result?.confusion_matrix}
+                      datasetId={result?.dataset_name}
                     />
                   </div>
                 )}
-              </>
-            ) : (
-              <div className="analytics-two-col">
-                <MetricsGrid metrics={result?.metrics} />
-                <ConfusionMatrix
-                  matrix={result?.confusion_matrix}
-                  datasetId={result?.dataset_name}
-                />
-              </div>
-            )}
-          </section>
+              </section>
 
-          {/* Row-Level Prediction Inspection & CSV Export */}
-          <section id="predictions-section" className="card">
+              {/* Row-Level Prediction Inspection & CSV Export */}
+              <section id="predictions-section" className="card">
             <div className="card-header">
               <div>
                 <h3 className="card-title">Row-Level Prediction Inspection</h3>
@@ -382,6 +541,8 @@ export default function Dashboard() {
               </div>
             </div>
           </section>
+            </>
+          )}
         </div>
       </main>
     </div>

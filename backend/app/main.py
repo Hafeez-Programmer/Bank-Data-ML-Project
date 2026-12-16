@@ -1,12 +1,18 @@
 """FastAPI application entrypoint with lifespan model loading and CORS."""
 
 from contextlib import asynccontextmanager
+from pathlib import Path
+import sys
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS
-from app.routers import clustering_router, fraud_router, supervised_router
+from app.routers import clustering_router, fraud_router, supervised_router, training_router
 from app.schemas.response_schemas import HealthResponse
 from app.services.inference_service import model_registry
 
@@ -35,6 +41,7 @@ app.add_middleware(
 app.include_router(clustering_router.router)
 app.include_router(supervised_router.router)
 app.include_router(fraud_router.router)
+app.include_router(training_router.router)
 
 
 @app.get("/api/v1/health", response_model=HealthResponse, tags=["Health"])

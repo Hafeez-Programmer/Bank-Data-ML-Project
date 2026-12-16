@@ -1,13 +1,14 @@
 import React, { useRef, useState } from 'react';
-import { UploadCloud, FileSpreadsheet, Play, Loader2, X, Trash2 } from 'lucide-react';
+import { UploadCloud, FileSpreadsheet, Play, Loader2, X, Trash2, PlusCircle } from 'lucide-react';
 import { DATASET_CONFIGS } from '../api/mlApiClient';
 
 export default function TestUploadForm({
   selectedDatasetId,
   onDatasetChange,
-  onRunEvaluation,
+  onRunTraining,
   onClearUploadedData,
-  hasUploadedResult,
+  hasTrainedVersion,
+  nextVersionLabel,
   backendOnline,
   isLoading,
 }) {
@@ -22,7 +23,7 @@ export default function TestUploadForm({
   const handleFileValidation = (file) => {
     if (!file) return;
     if (!file.name.toLowerCase().endsWith('.csv')) {
-      setFileError('Invalid file type. Please upload a .csv test dataset.');
+      setFileError('Invalid file type. Please upload a .csv dataset.');
       return;
     }
     setFileError('');
@@ -36,7 +37,7 @@ export default function TestUploadForm({
     handleFileValidation(file);
   };
 
-  const handleDeleteTestData = (e) => {
+  const handleClearFile = (e) => {
     if (e) e.stopPropagation();
     setSelectedFile(null);
     setFileError('');
@@ -48,28 +49,37 @@ export default function TestUploadForm({
     }
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!selectedFile) {
-      setFileError('Please select or drop a .csv test file before running evaluation.');
+      setFileError('Please select or drop a raw .csv dataset file before training.');
       return;
     }
     setFileError('');
-    onRunEvaluation(selectedDatasetId, selectedFile);
+    const ok = await onRunTraining(selectedDatasetId, selectedFile);
+    if (ok) {
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   return (
     <section className="card upload-card">
       <div className="card-header">
         <div>
-          <h2 className="card-title">Test Dataset Upload &amp; Model Evaluation</h2>
+          <h2 className="card-title">
+            {hasTrainedVersion
+              ? `Upload Next Dataset Part (${nextVersionLabel}) & Retrain`
+              : 'Raw Dataset Upload, Auto-Split & Model Training'}
+          </h2>
           <p className="card-subtitle">
-            Select a target dataset, confirm the pipeline model, and upload a{' '}
-            <code>*_test.csv</code> file to run live FastAPI inference.
+            Upload a raw <code>.csv</code> dataset (saved to <code>data/raw/</code>). The backend
+            automatically splits 80/20 into <code>data/train/</code> &amp; <code>data/test/</code>,
+            trains the selected model, and records version <strong>{nextVersionLabel}</strong>.
           </p>
         </div>
         <span className={`status-tag ${backendOnline ? 'online' : 'offline'}`}>
-          {backendOnline ? 'FastAPI Live Inference' : 'Backend Offline'}
+          {backendOnline ? 'FastAPI Live Pipeline' : 'Backend Offline'}
         </span>
       </div>
 
@@ -77,7 +87,7 @@ export default function TestUploadForm({
         <div className="form-controls-col">
           <div className="form-field">
             <label htmlFor="dataset-select" className="field-label">
-              Target Dataset
+              Target Dataset &amp; Model
             </label>
             <select
               id="dataset-select"
@@ -86,6 +96,8 @@ export default function TestUploadForm({
               onChange={(e) => {
                 onDatasetChange(e.target.value);
                 setFileError('');
+                setSelectedFile(null);
+                if (fileInputRef.current) fileInputRef.current.value = '';
               }}
             >
               {DATASET_CONFIGS.map((ds) => (
@@ -97,7 +109,7 @@ export default function TestUploadForm({
           </div>
 
           <div className="form-field">
-            <span className="field-label">Active Model Pipeline</span>
+            <span className="field-label">Select Model to Apply</span>
             <div className="radio-group" role="radiogroup" aria-label="Active Model">
               {DATASET_CONFIGS.map((ds) => {
                 const checked = ds.id === selectedDatasetId;
@@ -111,7 +123,11 @@ export default function TestUploadForm({
                       name="active-model"
                       value={ds.id}
                       checked={checked}
-                      onChange={() => onDatasetChange(ds.id)}
+                      onChange={() => {
+                        onDatasetChange(ds.id);
+                        setSelectedFile(null);
+                        if (fileInputRef.current) fileInputRef.current.value = '';
+                      }}
                     />
                     <div className="radio-content">
                       <span className="radio-title">{ds.modelName}</span>
@@ -126,7 +142,9 @@ export default function TestUploadForm({
 
         <div className="form-dropzone-col">
           <span className="field-label">
-            Test CSV File (<code>{activeConfig.expectedTestFile}</code>)
+            {hasTrainedVersion
+              ? `Upload Another Dataset for ${activeConfig.shortLabel} (${nextVersionLabel})`
+              : `Raw CSV Dataset for ${activeConfig.shortLabel} (${nextVersionLabel})`}
           </span>
 
           <div
@@ -163,27 +181,33 @@ export default function TestUploadForm({
                 <div className="file-details">
                   <div className="file-name">{selectedFile.name}</div>
                   <div className="file-size">
-                    {(selectedFile.size / 1024).toFixed(1)} KB •{' '}
-                    {hasUploadedResult ? 'Evaluated on backend' : 'Ready for evaluation'}
+                    {(selectedFile.size / 1024).toFixed(1)} KB • Ready to save to{' '}
+                    <code>data/raw/</code>, split &amp; train ({nextVersionLabel})
                   </div>
                 </div>
                 <button
                   type="button"
                   className="clear-file-btn"
                   title="Remove file"
-                  onClick={handleDeleteTestData}
+                  onClick={handleClearFile}
                 >
                   <X size={16} />
                 </button>
               </div>
             ) : (
               <div className="dropzone-placeholder">
-                <UploadCloud size={28} className="upload-icon" />
+                {hasTrainedVersion ? (
+                  <PlusCircle size={28} className="upload-icon" />
+                ) : (
+                  <UploadCloud size={28} className="upload-icon" />
+                )}
                 <div className="dropzone-text">
-                  <strong>Click to browse</strong> or drag &amp; drop a <code>.csv</code> file
+                  <strong>Click to browse</strong> or drag &amp; drop a raw <code>.csv</code> file
                 </div>
                 <div className="dropzone-hint">
-                  Upload <code>{activeConfig.expectedTestFile}</code> to run real model inference
+                  {hasTrainedVersion
+                    ? `Upload the next part of the ${activeConfig.shortLabel} dataset to create ${nextVersionLabel}`
+                    : `Auto-splits into data/train/ & data/test/ and trains ${activeConfig.modelName}`}
                 </div>
               </div>
             )}
@@ -192,15 +216,15 @@ export default function TestUploadForm({
           {fileError && <p className="form-error">{fileError}</p>}
 
           <div className="submit-row">
-            {(selectedFile || hasUploadedResult) && (
+            {selectedFile && (
               <button
                 type="button"
                 className="delete-data-btn"
                 disabled={isLoading}
-                onClick={handleDeleteTestData}
+                onClick={handleClearFile}
               >
                 <Trash2 size={16} />
-                <span>Delete Test Data &amp; Re-upload</span>
+                <span>Delete Selected File</span>
               </button>
             )}
             <button
@@ -211,12 +235,16 @@ export default function TestUploadForm({
               {isLoading ? (
                 <>
                   <Loader2 size={16} className="spin" />
-                  <span>Running Evaluation...</span>
+                  <span>Splitting &amp; Training ({nextVersionLabel})...</span>
                 </>
               ) : (
                 <>
                   <Play size={16} />
-                  <span>Run Model Evaluation</span>
+                  <span>
+                    {hasTrainedVersion
+                      ? `Upload & Train ${nextVersionLabel}`
+                      : `Split & Train Model (${nextVersionLabel})`}
+                  </span>
                 </>
               )}
             </button>

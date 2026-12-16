@@ -223,6 +223,61 @@ export async function checkBackendHealth() {
 }
 
 /**
+ * Upload a raw CSV dataset to data/raw/, auto-split into train/test, train the selected model,
+ * and return the versioned (v1, v2, ...) evaluation payload.
+ */
+export async function trainFromRawDataset(datasetId, uploadedFile) {
+  if (!uploadedFile) {
+    throw new Error('Please select or drop a raw .csv dataset file before training.');
+  }
+
+  const formData = new FormData();
+  formData.append('file', uploadedFile);
+
+  const response = await fetch(`${API_BASE_URL}/api/v1/train/${datasetId}`, {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!response.ok) {
+    let message = `Training error (${response.status})`;
+    try {
+      const errData = await response.json();
+      if (errData?.detail) message = errData.detail;
+    } catch {
+      // Ignore JSON parse errors
+    }
+    throw new Error(message);
+  }
+
+  return response.json();
+}
+
+/**
+ * Fetch saved version history (v1, v2, ...) for a dataset/model.
+ */
+export async function fetchDatasetVersions(datasetId) {
+  const response = await fetch(`${API_BASE_URL}/api/v1/versions/${datasetId}`);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch versions (${response.status})`);
+  }
+  return response.json();
+}
+
+/**
+ * Remove all datasets from data/raw, data/train, data/test and clear version history.
+ */
+export async function resetDashboardAndDatasets() {
+  const response = await fetch(`${API_BASE_URL}/api/v1/reset`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    throw new Error(`Reset failed (${response.status})`);
+  }
+  return response.json();
+}
+
+/**
  * Upload a test CSV to the matching FastAPI inference endpoint and return evaluation results.
  */
 export async function runModelEvaluation(datasetId, uploadedFile) {

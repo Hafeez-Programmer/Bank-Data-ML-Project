@@ -46,6 +46,13 @@ class EvaluationResponse(BaseModel):
     task_type: str
     evaluated_file: str
     is_simulated: bool = False
+    version: Optional[str] = None
+    timestamp: Optional[str] = None
+    raw_file: Optional[str] = None
+    train_file: Optional[str] = None
+    test_file: Optional[str] = None
+    train_rows: Optional[int] = None
+    test_rows: Optional[int] = None
     train_accuracy: Optional[float] = None
     summary: SummaryInfo
     metrics: Optional[ClassificationMetrics] = None
@@ -55,3 +62,4 @@ class EvaluationResponse(BaseModel):
     cluster_counts: Optional[list[ClusterCountItem]] = None
     segment_profiles: Optional[list[dict[str, Any]]] = None
     predictions_preview: list[dict[str, Any]]
+    versions: Optional[list[dict[str, Any]]] = None

@@ -3,7 +3,12 @@
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+DATA_DIR = BASE_DIR / "data"
+RAW_DATA_DIR = DATA_DIR / "raw"
+TRAIN_DATA_DIR = DATA_DIR / "train"
+TEST_DATA_DIR = DATA_DIR / "test"
 SAVED_MODELS_DIR = BASE_DIR / "backend" / "saved_models"
+VERSION_HISTORY_PATH = SAVED_MODELS_DIR / "version_history.json"
 
 MODEL_PATHS = {
     "loan_clustering": SAVED_MODELS_DIR / "loan_kmeans_pipeline.joblib",

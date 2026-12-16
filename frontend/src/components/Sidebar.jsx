@@ -1,8 +1,6 @@
 import React from 'react';
 import {
   Database,
-  Sparkles,
-  SlidersHorizontal,
   Target,
   BarChart3,
   Boxes,
@@ -16,8 +14,6 @@ const NAV_GROUPS = [
     title: 'Data Pipeline',
     items: [
       { id: 'pipeline-dataset', label: 'Dataset', icon: Database, sectionId: 'pipeline-section' },
-      { id: 'pipeline-cleaning', label: 'Cleaning', icon: Sparkles, sectionId: 'pipeline-section' },
-      { id: 'pipeline-transform', label: 'Transformation', icon: SlidersHorizontal, sectionId: 'pipeline-section' },
     ],
   },
   {
