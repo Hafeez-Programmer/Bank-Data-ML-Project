@@ -68,6 +68,10 @@ class ClusterCountItem(BaseModel):
 
 
 class EvaluationResponse(BaseModel):
+    run_id: Optional[int] = None
+    file_id: Optional[int] = None
+    run_type: Optional[str] = None
+    original_filename: Optional[str] = None
     dataset_name: str
     model_used: str
     task_type: str

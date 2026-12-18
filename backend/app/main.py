@@ -12,13 +12,21 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS
-from app.routers import clustering_router, fraud_router, supervised_router, training_router
+from app.db.database import init_db
+from app.routers import (
+    clustering_router,
+    fraud_router,
+    history_router,
+    supervised_router,
+    training_router,
+)
 from app.schemas.response_schemas import HealthResponse
 from app.services.inference_service import model_registry
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    init_db()
     model_registry.load_models()
     yield
 
@@ -42,6 +50,7 @@ app.include_router(clustering_router.router)
 app.include_router(supervised_router.router)
 app.include_router(fraud_router.router)
 app.include_router(training_router.router)
+app.include_router(history_router.router)
 
 
 @app.get("/api/v1/health", response_model=HealthResponse, tags=["Health"])

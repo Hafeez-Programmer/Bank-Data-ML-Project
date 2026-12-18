@@ -29,8 +29,16 @@ data/train/*.csv
 data/train/*.xlsx
 data/test/*.csv
 data/test/*.xlsx
+data/uploads/*.csv
+data/uploads/*.xlsx
 backend/saved_models/*.joblib
 backend/saved_models/*.pkl
+
+# SQLite Database Files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
 
 # Environment Variables & Secrets
 .env

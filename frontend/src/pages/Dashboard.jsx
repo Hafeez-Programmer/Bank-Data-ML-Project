@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, ChevronLeft, ChevronRight, CheckCircle2, Info, AlertCircle, Layers, RotateCcw } from 'lucide-react';
+import { Download, ChevronLeft, ChevronRight, CheckCircle2, Info, AlertCircle, Layers, RotateCcw, Database } from 'lucide-react';
 import Sidebar from '../components/Sidebar';
 import TestUploadForm from '../components/TestUploadForm';
 import KpiSummaryCards from '../components/KpiSummaryCards';
@@ -10,41 +10,93 @@ import PredictionSummaryCard from '../components/PredictionSummaryCard';
 import {
   DATASET_CONFIGS,
   checkBackendHealth,
+  fetchDatasetHistory,
   fetchDatasetVersions,
+  fetchRunTestRecords,
+  getRunTestCsvDownloadUrl,
+  getUploadedFileDownloadUrl,
   resetDashboardAndDatasets,
   runModelEvaluation,
   trainFromRawDataset,
 } from '../api/mlApiClient';
 
 const ROWS_PER_PAGE = 5;
+const DB_RECORDS_PER_PAGE = 10;
 
 export default function Dashboard() {
   const [selectedDatasetId, setSelectedDatasetId] = useState('loan_data_unsupervised');
   const [activeSection, setActiveSection] = useState('eval-accuracy');
   const [versions, setVersions] = useState([]);
+  const [savedRuns, setSavedRuns] = useState([]);
   const [activeVersion, setActiveVersion] = useState(null);
+  const [activeRunId, setActiveRunId] = useState(null);
   const [result, setResult] = useState(null);
   const [backendOnline, setBackendOnline] = useState(false);
   const [apiError, setApiError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [page, setPage] = useState(1);
+  const [dbRecordsPage, setDbRecordsPage] = useState(1);
+  const [dbRecordsState, setDbRecordsState] = useState({ total: 0, records: [] });
+  const [dbRecordsLoading, setDbRecordsLoading] = useState(false);
+
+  const loadDbTestRecords = async (runId, targetPage = 1) => {
+    if (!runId) {
+      setDbRecordsState({ total: 0, records: [] });
+      return;
+    }
+    setDbRecordsLoading(true);
+    try {
+      const data = await fetchRunTestRecords(runId, targetPage, DB_RECORDS_PER_PAGE);
+      setDbRecordsState({
+        total: data?.total || 0,
+        records: data?.records || [],
+      });
+    } catch {
+      setDbRecordsState({ total: 0, records: [] });
+    } finally {
+      setDbRecordsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setDbRecordsPage(1);
+    if (activeRunId) {
+      loadDbTestRecords(activeRunId, 1);
+    } else {
+      setDbRecordsState({ total: 0, records: [] });
+    }
+  }, [activeRunId]);
 
   const loadVersionsForDataset = async (datasetId) => {
     try {
-      const data = await fetchDatasetVersions(datasetId);
-      const list = data?.versions || [];
+      const [verData, histData] = await Promise.all([
+        fetchDatasetVersions(datasetId),
+        fetchDatasetHistory(datasetId).catch(() => ({ runs: [] })),
+      ]);
+      const list = verData?.versions || [];
+      const runs = histData?.runs || [];
       setVersions(list);
-      if (list.length > 0) {
+      setSavedRuns(runs);
+      if (runs.length > 0) {
+        const latestRun = runs[0];
+        setActiveRunId(latestRun.run_id ?? null);
+        setActiveVersion(latestRun.version ?? null);
+        setResult(latestRun);
+      } else if (list.length > 0) {
         const latest = list[list.length - 1];
         setActiveVersion(latest.version);
+        setActiveRunId(latest.run_id ?? null);
         setResult(latest);
       } else {
         setActiveVersion(null);
+        setActiveRunId(null);
         setResult(null);
       }
     } catch {
       setVersions([]);
+      setSavedRuns([]);
       setActiveVersion(null);
+      setActiveRunId(null);
       setResult(null);
     }
   };
@@ -77,8 +129,12 @@ export default function Dashboard() {
       const list = res?.versions || [res];
       setVersions(list);
       setActiveVersion(res.version);
+      setActiveRunId(res.run_id ?? null);
       setResult(res);
       setBackendOnline(true);
+      fetchDatasetHistory(datasetId)
+        .then((hist) => setSavedRuns(hist?.runs || []))
+        .catch(() => {});
       return true;
     } catch (err) {
       setApiError(err.message || 'Failed to split and train on uploaded raw dataset.');
@@ -95,8 +151,12 @@ export default function Dashboard() {
     try {
       const res = await runModelEvaluation(datasetId, uploadedFile);
       setActiveVersion(null);
+      setActiveRunId(res.run_id ?? null);
       setResult(res);
       setBackendOnline(true);
+      fetchDatasetHistory(datasetId)
+        .then((hist) => setSavedRuns(hist?.runs || []))
+        .catch(() => {});
       return true;
     } catch (err) {
       setApiError(err.message || 'Failed to run prediction on uploaded CSV.');
@@ -107,7 +167,8 @@ export default function Dashboard() {
   };
 
   const handleSelectVersion = (verObj) => {
-    setActiveVersion(verObj.version);
+    setActiveVersion(verObj.version ?? null);
+    setActiveRunId(verObj.run_id ?? null);
     setResult(verObj);
     setPage(1);
   };
@@ -122,7 +183,9 @@ export default function Dashboard() {
     try {
       await resetDashboardAndDatasets();
       setVersions([]);
+      setSavedRuns([]);
       setActiveVersion(null);
+      setActiveRunId(null);
       setResult(null);
       setPage(1);
     } catch (err) {
@@ -188,6 +251,12 @@ export default function Dashboard() {
     link.click();
     URL.revokeObjectURL(url);
   };
+
+  const dbTotalPages = Math.max(1, Math.ceil((dbRecordsState.total || 0) / DB_RECORDS_PER_PAGE));
+  const dbFeatureColumns =
+    dbRecordsState.records.length > 0
+      ? Object.keys(dbRecordsState.records[0].row_data || {}).slice(0, 6)
+      : [];
 
   const getBadgeClass = (label) => {
     if (label === 'Fraud' || label === 'Non-Approved') return 'badge-danger';
@@ -337,6 +406,89 @@ export default function Dashboard() {
                           {typeof v.metrics?.f1_score === 'number'
                             ? `${(v.metrics.f1_score * 100).toFixed(2)}%`
                             : 'N/A'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* SQLite Saved History (Uploaded CSVs, Accuracy & Confusion Matrix) */}
+          {savedRuns.length > 0 && (
+            <section className="card version-card" aria-label="Saved Database Runs">
+              <div className="card-header">
+                <div>
+                  <h3 className="card-title">
+                    <Database size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    SQLite Saved CSVs &amp; Evaluation History ({savedRuns.length})
+                  </h3>
+                  <p className="card-subtitle">
+                    Every uploaded CSV, accuracy score, and confusion matrix is stored in SQLite.
+                    Click any row to inspect it or download the saved CSV.
+                  </p>
+                </div>
+              </div>
+
+              <div className="table-wrap">
+                <table className="predictions-table version-table">
+                  <thead>
+                    <tr>
+                      <th>Run</th>
+                      <th>Type</th>
+                      <th>Uploaded CSV</th>
+                      <th>Rows</th>
+                      <th>Accuracy</th>
+                      <th>Confusion Matrix (TP/FP/FN/TN)</th>
+                      <th>Saved At</th>
+                      <th>CSV File</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {savedRuns.map((run) => (
+                      <tr
+                        key={run.run_id || `${run.version}-${run.timestamp}`}
+                        className={activeRunId === run.run_id ? 'active-version-row' : ''}
+                        onClick={() => handleSelectVersion(run)}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <td className="mono">#{run.run_id ?? '-'}</td>
+                        <td>
+                          <span className={`badge ${run.run_type === 'train' ? 'badge-info' : 'badge-success'}`}>
+                            {run.run_type === 'train' ? `Train (${run.version})` : 'Predict'}
+                          </span>
+                        </td>
+                        <td className="mono">{run.original_filename || run.evaluated_file}</td>
+                        <td className="mono">
+                          {(run.summary?.total_test_records ?? 0).toLocaleString()}
+                        </td>
+                        <td className="mono">
+                          {typeof run.metrics?.accuracy === 'number'
+                            ? `${(run.metrics.accuracy * 100).toFixed(2)}%`
+                            : 'N/A'}
+                        </td>
+                        <td className="mono">
+                          {run.confusion_matrix
+                            ? `${run.confusion_matrix.tp} / ${run.confusion_matrix.fp} / ${run.confusion_matrix.fn} / ${run.confusion_matrix.tn}`
+                            : 'N/A'}
+                        </td>
+                        <td className="mono">
+                          {run.timestamp ? new Date(run.timestamp).toLocaleString() : 'N/A'}
+                        </td>
+                        <td onClick={(e) => e.stopPropagation()}>
+                          {run.file_id ? (
+                            <a
+                              href={getUploadedFileDownloadUrl(run.file_id)}
+                              className="secondary-btn"
+                              style={{ padding: '4px 10px', fontSize: '12px', textDecoration: 'none' }}
+                            >
+                              <Download size={13} />
+                              <span>CSV</span>
+                            </a>
+                          ) : (
+                            '—'
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -588,6 +740,119 @@ export default function Dashboard() {
               </div>
             </div>
           </section>
+
+              {/* Individual Test Rows Stored in SQLite (test_records table) */}
+              {activeRunId && dbRecordsState.total > 0 && (
+                <section className="card" aria-label="SQLite Test Records">
+                  <div className="card-header">
+                    <div>
+                      <h3 className="card-title">
+                        <Database size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                        SQLite Saved Test Data ({dbRecordsState.total.toLocaleString()} rows)
+                      </h3>
+                      <p className="card-subtitle">
+                        Individual test rows &amp; predictions stored in the{' '}
+                        <code>test_records</code> SQLite table for Run #{activeRunId}.
+                      </p>
+                    </div>
+                    <a
+                      href={getRunTestCsvDownloadUrl(activeRunId)}
+                      className="secondary-btn"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      <Download size={15} />
+                      <span>Download All Test Rows CSV</span>
+                    </a>
+                  </div>
+
+                  <div className="table-wrap">
+                    <table className="predictions-table">
+                      <thead>
+                        <tr>
+                          <th>Row #</th>
+                          <th>Actual</th>
+                          <th>Predicted</th>
+                          <th>Label</th>
+                          <th>Confidence</th>
+                          {dbFeatureColumns.map((col) => (
+                            <th key={col}>{col}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {dbRecordsLoading ? (
+                          <tr>
+                            <td colSpan={5 + dbFeatureColumns.length} className="mono">
+                              Loading test rows from SQLite...
+                            </td>
+                          </tr>
+                        ) : (
+                          dbRecordsState.records.map((rec) => (
+                            <tr key={rec.id || rec.row_number}>
+                              <td className="mono">#{rec.row_number}</td>
+                              <td className="mono">{rec.actual ?? 'N/A'}</td>
+                              <td className="mono">{rec.predicted}</td>
+                              <td>
+                                <span className={`badge ${getBadgeClass(rec.predicted_label)}`}>
+                                  {rec.predicted_label}
+                                </span>
+                              </td>
+                              <td className="mono">{(rec.confidence * 100).toFixed(1)}%</td>
+                              {dbFeatureColumns.map((col) => {
+                                const val = rec.row_data?.[col];
+                                return (
+                                  <td key={col} className="mono">
+                                    {val === null || val === undefined ? '—' : String(val)}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="pagination-bar">
+                    <span className="pagination-info">
+                      Showing {(dbRecordsPage - 1) * DB_RECORDS_PER_PAGE + 1}–
+                      {Math.min(dbRecordsPage * DB_RECORDS_PER_PAGE, dbRecordsState.total)} of{' '}
+                      {dbRecordsState.total.toLocaleString()} SQLite test rows
+                    </span>
+                    <div className="pagination-controls">
+                      <button
+                        type="button"
+                        className="page-btn"
+                        disabled={dbRecordsPage === 1 || dbRecordsLoading}
+                        onClick={() => {
+                          const nextPage = Math.max(1, dbRecordsPage - 1);
+                          setDbRecordsPage(nextPage);
+                          loadDbTestRecords(activeRunId, nextPage);
+                        }}
+                      >
+                        <ChevronLeft size={16} />
+                        <span>Prev</span>
+                      </button>
+                      <span className="page-indicator">
+                        Page {dbRecordsPage} of {dbTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        className="page-btn"
+                        disabled={dbRecordsPage === dbTotalPages || dbRecordsLoading}
+                        onClick={() => {
+                          const nextPage = Math.min(dbTotalPages, dbRecordsPage + 1);
+                          setDbRecordsPage(nextPage);
+                          loadDbTestRecords(activeRunId, nextPage);
+                        }}
+                      >
+                        <span>Next</span>
+                        <ChevronRight size={16} />
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
             </>
           )}
         </div>

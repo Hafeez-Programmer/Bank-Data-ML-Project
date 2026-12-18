@@ -265,6 +265,44 @@ export async function fetchDatasetVersions(datasetId) {
 }
 
 /**
+ * Fetch all saved SQLite training and prediction runs for a dataset/model.
+ */
+export async function fetchDatasetHistory(datasetId) {
+  const response = await fetch(`${API_BASE_URL}/api/v1/history/${datasetId}`);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch run history (${response.status})`);
+  }
+  return response.json();
+}
+
+/**
+ * Build the download URL for a CSV file saved in SQLite.
+ */
+export function getUploadedFileDownloadUrl(fileId) {
+  return `${API_BASE_URL}/api/v1/files/${fileId}/download`;
+}
+
+/**
+ * Fetch paginated individual test rows stored in SQLite (test_records) for a run.
+ */
+export async function fetchRunTestRecords(runId, page = 1, pageSize = 10) {
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/runs/${runId}/records?page=${page}&page_size=${pageSize}`
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch SQLite test records (${response.status})`);
+  }
+  return response.json();
+}
+
+/**
+ * Build the download URL for all individual test rows stored in SQLite for a run.
+ */
+export function getRunTestCsvDownloadUrl(runId) {
+  return `${API_BASE_URL}/api/v1/runs/${runId}/test-csv`;
+}
+
+/**
  * Remove all datasets from data/raw, data/train, data/test and clear version history.
  */
 export async function resetDashboardAndDatasets() {

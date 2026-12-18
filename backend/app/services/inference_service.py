@@ -6,6 +6,8 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +17,10 @@ import pandas as pd
 import torch
 from fastapi import HTTPException
 from sklearn.metrics import accuracy_score, silhouette_score
+from sqlalchemy.orm import Session
 
-from app.config import BASE_DIR, MODEL_PATHS
+from app.config import BASE_DIR, MODEL_PATHS, UPLOAD_DATA_DIR
+from app.db.repository import save_evaluation_run
 from app.services.metrics_service import compute_binary_metrics
 
 if str(BASE_DIR) not in sys.path:
@@ -155,6 +159,32 @@ def build_supervised_prediction_summary(
         "low_confidence_pct": pct(low_conf),
         "by_home_ownership": by_home_ownership,
     }
+
+
+def build_db_test_records(
+    df: pd.DataFrame,
+    y_pred: np.ndarray,
+    confidences: np.ndarray,
+    *,
+    label_fn: Callable[[int], str],
+    y_actual: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Build per-row dictionaries for bulk-saving every test row into SQLite."""
+    raw_rows = df.to_dict(orient="records")
+    records: list[dict[str, Any]] = []
+    for idx, row_dict in enumerate(raw_rows):
+        pred_val = int(y_pred[idx])
+        records.append(
+            {
+                "row_number": idx + 1,
+                "actual": int(y_actual[idx]) if y_actual is not None else None,
+                "predicted": pred_val,
+                "predicted_label": label_fn(pred_val),
+                "confidence": round(float(confidences[idx]), 4),
+                "row_data": row_dict,
+            }
+        )
+    return records
 
 
 def build_supervised_preview_rows(
@@ -355,6 +385,13 @@ class ModelRegistry:
             )
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
+        db_records = build_db_test_records(
+            df,
+            y_pred,
+            confidences,
+            label_fn=lambda c: f"Cluster {c}",
+            y_actual=y_true if has_status else None,
+        )
         return {
             "dataset_name": "loan_data_unsupervised",
             "model_used": "K-Means Clustering (2 Clusters)",
@@ -374,6 +411,7 @@ class ModelRegistry:
             "cluster_counts": cluster_counts,
             "segment_profiles": segment_profiles,
             "predictions_preview": preview_rows,
+            "_test_records": db_records,
         }
 
     def evaluate_supervised(self, file_bytes: bytes, filename: str) -> dict[str, Any]:
@@ -451,6 +489,14 @@ class ModelRegistry:
         y_actual = df["approved_status"].to_numpy() if has_target else None
         preview_rows = build_supervised_preview_rows(df, y_pred, y_prob, y_actual=y_actual)
         prediction_summary = build_supervised_prediction_summary(df, y_pred, y_prob)
+        confidences = np.where(np.asarray(y_pred, dtype=int) == 1, y_prob, 1.0 - y_prob)
+        db_records = build_db_test_records(
+            df,
+            y_pred,
+            confidences,
+            label_fn=lambda p: "Approved" if p == 1 else "Non-Approved",
+            y_actual=y_actual,
+        )
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
         return {
@@ -470,6 +516,7 @@ class ModelRegistry:
             "metrics": metrics,
             "confusion_matrix": matrix,
             "predictions_preview": preview_rows,
+            "_test_records": db_records,
         }
 
     def evaluate_fraud(self, file_bytes: bytes, filename: str) -> dict[str, Any]:
@@ -548,6 +595,15 @@ class ModelRegistry:
             )
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
+        fraud_confidences = np.where(y_pred == 1, y_prob, 1.0 - y_prob)
+        fraud_actual = df[target_col].to_numpy(dtype=int) if target_col is not None else None
+        db_records = build_db_test_records(
+            df,
+            y_pred,
+            fraud_confidences,
+            label_fn=lambda p: "Fraud" if p == 1 else "Legitimate",
+            y_actual=fraud_actual,
+        )
         return {
             "dataset_name": "credit_card_fraud_detection",
             "model_used": "1D-CNN (PyTorch Fraud Detector)",
@@ -562,7 +618,37 @@ class ModelRegistry:
             "metrics": metrics,
             "confusion_matrix": matrix,
             "predictions_preview": preview_rows,
+            "_test_records": db_records,
         }
 
 
 model_registry = ModelRegistry()
+
+
+def persist_prediction_run(
+    db: Session,
+    result: dict[str, Any],
+    file_bytes: bytes,
+    filename: str,
+) -> dict[str, Any]:
+    """Save an uploaded prediction CSV to disk and persist its metrics/confusion matrix/rows in SQLite."""
+    UPLOAD_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(filename).name
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    stored_filename = f"{result['dataset_name']}_predict_{stamp}_{safe_name}"
+    upload_path = UPLOAD_DATA_DIR / stored_filename
+    upload_path.write_bytes(file_bytes)
+
+    test_records = result.pop("_test_records", None)
+    row_count = int((result.get("summary") or {}).get("total_test_records", 0))
+    return save_evaluation_run(
+        db,
+        upload_type="predict",
+        original_filename=safe_name,
+        stored_filename=stored_filename,
+        file_path=upload_path,
+        file_size_bytes=len(file_bytes),
+        row_count=row_count,
+        payload=result,
+        test_records=test_records,
+    )

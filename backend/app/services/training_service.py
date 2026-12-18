@@ -28,7 +28,17 @@ from app.config import (
     SAVED_MODELS_DIR,
     TEST_DATA_DIR,
     TRAIN_DATA_DIR,
+    UPLOAD_DATA_DIR,
     VERSION_HISTORY_PATH,
+)
+from app.db.database import SessionLocal
+from app.db.repository import (
+    clear_all_db_records,
+    clear_dataset_runs,
+    get_history_for_dataset,
+    get_versions_for_dataset,
+    next_version_label,
+    save_evaluation_run,
 )
 from app.services.inference_service import (
     FRAUD_CAT_FEATURES,
@@ -36,6 +46,7 @@ from app.services.inference_service import (
     Fraud1DCNN,
     _parse_emp_length,
     _read_clean_csv,
+    build_db_test_records,
     build_fraud_preprocessor,
     build_supervised_prediction_summary,
     build_supervised_preview_rows,
@@ -45,54 +56,53 @@ from app.services.inference_service import (
 )
 from app.services.metrics_service import compute_binary_metrics
 from ml_pipeline.train_fraud_cnn import derive_unusual_pattern_labels
+from sqlalchemy.orm import Session
 
 RANDOM_STATE = 42
 
 
-def _load_history() -> dict[str, list[dict[str, Any]]]:
-    if not VERSION_HISTORY_PATH.exists():
-        return {}
-    try:
-        with open(VERSION_HISTORY_PATH, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+def get_versions(dataset_id: str, db: Session | None = None) -> list[dict[str, Any]]:
+    """Return all recorded training versions (v1, v2, ...) for a dataset from SQLite."""
+    if db is not None:
+        return get_versions_for_dataset(db, dataset_id)
+    with SessionLocal() as session:
+        return get_versions_for_dataset(session, dataset_id)
 
 
-def _save_history(history: dict[str, list[dict[str, Any]]]) -> None:
-    SAVED_MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(VERSION_HISTORY_PATH, "w", encoding="utf-8") as fh:
-        json.dump(history, fh, indent=2)
+def get_history(dataset_id: str, db: Session | None = None) -> list[dict[str, Any]]:
+    """Return all training and prediction runs for a dataset from SQLite."""
+    if db is not None:
+        return get_history_for_dataset(db, dataset_id)
+    with SessionLocal() as session:
+        return get_history_for_dataset(session, dataset_id)
 
 
-def get_versions(dataset_id: str) -> list[dict[str, Any]]:
-    """Return all recorded training/evaluation versions (v1, v2, ...) for a dataset."""
-    history = _load_history()
-    return history.get(dataset_id, [])
+def clear_versions(dataset_id: str, db: Session | None = None) -> None:
+    """Clear recorded SQLite history for a dataset."""
+    if db is not None:
+        clear_dataset_runs(db, dataset_id)
+        return
+    with SessionLocal() as session:
+        clear_dataset_runs(session, dataset_id)
 
 
-def clear_versions(dataset_id: str) -> None:
-    """Clear recorded version history for a dataset."""
-    history = _load_history()
-    if dataset_id in history:
-        del history[dataset_id]
-        _save_history(history)
-
-
-def reset_all_datasets_and_versions() -> None:
-    """Delete all uploaded/split CSV datasets from raw/, train/, test/ and clear version history."""
-    for folder in (RAW_DATA_DIR, TRAIN_DATA_DIR, TEST_DATA_DIR):
+def reset_all_datasets_and_versions(db: Session | None = None) -> None:
+    """Delete all uploaded/split CSV datasets and clear all SQLite records."""
+    for folder in (RAW_DATA_DIR, TRAIN_DATA_DIR, TEST_DATA_DIR, UPLOAD_DATA_DIR):
         if folder.exists():
             for csv_file in folder.glob("*.csv"):
                 csv_file.unlink(missing_ok=True)
     if VERSION_HISTORY_PATH.exists():
         VERSION_HISTORY_PATH.unlink(missing_ok=True)
+    if db is not None:
+        clear_all_db_records(db)
+        return
+    with SessionLocal() as session:
+        clear_all_db_records(session)
 
 
-def _next_version_label(dataset_id: str) -> str:
-    existing = get_versions(dataset_id)
-    return f"v{len(existing) + 1}"
+def _next_version_label(dataset_id: str, db: Session) -> str:
+    return next_version_label(db, dataset_id)
 
 
 def _train_clustering_from_raw(
@@ -244,6 +254,14 @@ def _train_clustering_from_raw(
             }
         )
 
+    db_records = build_db_test_records(
+        test_df,
+        y_test_pred,
+        confidences,
+        label_fn=lambda c: f"Cluster {c}",
+        y_actual=y_test if has_status else None,
+    )
+
     return {
         "dataset_name": "loan_data_unsupervised",
         "model_used": "K-Means Clustering (2 Clusters)",
@@ -270,6 +288,7 @@ def _train_clustering_from_raw(
         "cluster_counts": cluster_counts,
         "segment_profiles": segment_profiles,
         "predictions_preview": preview_rows,
+        "_test_records": db_records,
     }
 
 
@@ -432,6 +451,14 @@ def _train_supervised_from_raw(
     total_test = len(test_df)
     preview_rows = build_supervised_preview_rows(test_df, y_test_pred, y_test_prob, y_actual=y_test)
     prediction_summary = build_supervised_prediction_summary(test_df, y_test_pred, y_test_prob)
+    confidences = np.where(np.asarray(y_test_pred, dtype=int) == 1, y_test_prob, 1.0 - y_test_prob)
+    db_records = build_db_test_records(
+        test_df,
+        y_test_pred,
+        confidences,
+        label_fn=lambda p: "Approved" if p == 1 else "Non-Approved",
+        y_actual=y_test,
+    )
 
     return {
         "dataset_name": "loan_data_supervised",
@@ -457,6 +484,7 @@ def _train_supervised_from_raw(
         "metrics": metrics,
         "confusion_matrix": matrix,
         "predictions_preview": preview_rows,
+        "_test_records": db_records,
     }
 
 
@@ -567,6 +595,15 @@ def _train_fraud_from_raw(
             }
         )
 
+    fraud_confidences = np.where(y_test_pred == 1, test_probs, 1.0 - test_probs)
+    db_records = build_db_test_records(
+        test_df,
+        y_test_pred,
+        fraud_confidences,
+        label_fn=lambda p: "Fraud" if p == 1 else "Legitimate",
+        y_actual=y_test,
+    )
+
     return {
         "dataset_name": "credit_card_fraud_detection",
         "model_used": "1D-CNN (PyTorch Fraud Detector)",
@@ -589,6 +626,7 @@ def _train_fraud_from_raw(
         "metrics": metrics,
         "confusion_matrix": matrix,
         "predictions_preview": preview_rows,
+        "_test_records": db_records,
     }
 
 
@@ -597,13 +635,20 @@ def train_from_raw_upload(
     file_bytes: bytes,
     filename: str,
     test_size: float = 0.2,
+    db: Session | None = None,
 ) -> dict[str, Any]:
-    """Save raw upload to data/raw/, split into data/train/ & data/test/, train model, and store version."""
+    """Save raw upload to data/raw/, split into data/train/ & data/test/, train model, and store in SQLite."""
     if dataset_id not in ("loan_data_unsupervised", "loan_data_supervised", "credit_card_fraud_detection"):
         raise HTTPException(status_code=400, detail=f"Unsupported dataset_id: {dataset_id}")
 
+    if db is None:
+        with SessionLocal() as session:
+            return train_from_raw_upload(
+                dataset_id, file_bytes, filename, test_size=test_size, db=session
+            )
+
     start = time.perf_counter()
-    version = _next_version_label(dataset_id)
+    version = _next_version_label(dataset_id, db)
 
     RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = Path(filename).name
@@ -620,12 +665,18 @@ def train_from_raw_upload(
     else:
         result = _train_fraud_from_raw(raw_path, version, raw_filename, test_size, start)
 
-    history = _load_history()
-    history.setdefault(dataset_id, []).append(result)
-    _save_history(history)
-
-    versions_snapshot = [
-        {k: v for k, v in item.items() if k != "versions"}
-        for item in history[dataset_id]
-    ]
-    return {**result, "versions": versions_snapshot}
+    test_records = result.pop("_test_records", None)
+    total_rows = int((result.get("train_rows") or 0) + (result.get("test_rows") or 0))
+    saved_run = save_evaluation_run(
+        db,
+        upload_type="train",
+        original_filename=safe_name,
+        stored_filename=raw_filename,
+        file_path=raw_path,
+        file_size_bytes=len(file_bytes),
+        row_count=total_rows,
+        payload=result,
+        test_records=test_records,
+    )
+    versions_snapshot = get_versions_for_dataset(db, dataset_id)
+    return {**saved_run, "versions": versions_snapshot}

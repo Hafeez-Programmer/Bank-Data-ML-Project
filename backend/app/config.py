@@ -7,8 +7,11 @@ DATA_DIR = BASE_DIR / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
 TRAIN_DATA_DIR = DATA_DIR / "train"
 TEST_DATA_DIR = DATA_DIR / "test"
+UPLOAD_DATA_DIR = DATA_DIR / "uploads"
 SAVED_MODELS_DIR = BASE_DIR / "backend" / "saved_models"
 VERSION_HISTORY_PATH = SAVED_MODELS_DIR / "version_history.json"
+DB_PATH = BASE_DIR / "backend" / "bank_ml.db"
+DATABASE_URL = f"sqlite:///{DB_PATH.as_posix()}"
 
 MODEL_PATHS = {
     "loan_clustering": SAVED_MODELS_DIR / "loan_kmeans_pipeline.joblib",
