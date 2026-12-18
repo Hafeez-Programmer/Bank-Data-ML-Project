@@ -6,11 +6,13 @@ import KpiSummaryCards from '../components/KpiSummaryCards';
 import MetricsGrid from '../components/MetricsGrid';
 import ConfusionMatrix from '../components/ConfusionMatrix';
 import ClusterChart from '../components/ClusterChart';
+import PredictionSummaryCard from '../components/PredictionSummaryCard';
 import {
   DATASET_CONFIGS,
   checkBackendHealth,
   fetchDatasetVersions,
   resetDashboardAndDatasets,
+  runModelEvaluation,
   trainFromRawDataset,
 } from '../api/mlApiClient';
 
@@ -80,6 +82,24 @@ export default function Dashboard() {
       return true;
     } catch (err) {
       setApiError(err.message || 'Failed to split and train on uploaded raw dataset.');
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleRunPrediction = async (datasetId, uploadedFile) => {
+    setIsLoading(true);
+    setApiError('');
+    setPage(1);
+    try {
+      const res = await runModelEvaluation(datasetId, uploadedFile);
+      setActiveVersion(null);
+      setResult(res);
+      setBackendOnline(true);
+      return true;
+    } catch (err) {
+      setApiError(err.message || 'Failed to run prediction on uploaded CSV.');
       return false;
     } finally {
       setIsLoading(false);
@@ -196,7 +216,11 @@ export default function Dashboard() {
           <div className="topbar-badges">
             <span className="pill-neutral">
               <Info size={14} />{' '}
-              {result ? `Trained (${result.version || 'Live'})` : 'Awaiting Dataset Upload'}
+              {result
+                ? result.version
+                  ? `Trained (${result.version})`
+                  : 'Live Prediction'
+                : 'Awaiting Dataset Upload'}
             </span>
             <button
               type="button"
@@ -224,6 +248,7 @@ export default function Dashboard() {
             selectedDatasetId={selectedDatasetId}
             onDatasetChange={handleSelectDataset}
             onRunTraining={handleRunTraining}
+            onRunPrediction={handleRunPrediction}
             onClearUploadedData={handleClearUploadedData}
             hasTrainedVersion={versions.length > 0}
             nextVersionLabel={nextVersionLabel}
@@ -393,13 +418,31 @@ export default function Dashboard() {
                     />
                   </div>
                   <div className="accuracy-hero-meta">
-                    Evaluated test split: <code>{result?.evaluated_file}</code>
+                    {result?.dataset_name === 'loan_data_supervised' &&
+                    result?.metrics_source === 'saved_training_benchmark' ? (
+                      <>
+                        Saved model test benchmark (no <code>approved_status</code> in{' '}
+                        <code>{result?.evaluated_file}</code>)
+                      </>
+                    ) : (
+                      <>
+                        Evaluated test split: <code>{result?.evaluated_file}</code>
+                      </>
+                    )}
                   </div>
                 </div>
               </section>
 
               {/* Top 3 KPI Summary Cards */}
               <KpiSummaryCards result={result} />
+
+              {/* Live Prediction Summary computed directly from uploaded CSV (Decision Tree only) */}
+              {result?.dataset_name === 'loan_data_supervised' && (
+                <PredictionSummaryCard
+                  summary={result?.prediction_summary}
+                  evaluatedFile={result?.evaluated_file}
+                />
+              )}
 
               {/* Evaluation Metrics & Matrix / Cluster Charts */}
               <section id="metrics-section">
@@ -493,7 +536,11 @@ export default function Dashboard() {
                       ) : (
                         <>
                           <td className="mono">{row.amount}</td>
-                          <td className="mono">{row.actual}</td>
+                          <td className="mono">
+                            {result?.dataset_name === 'loan_data_supervised'
+                              ? (row.actual ?? 'N/A')
+                              : row.actual}
+                          </td>
                           <td className="mono">{row.predicted}</td>
                           <td>
                             <span className={`badge ${getBadgeClass(row.label)}`}>

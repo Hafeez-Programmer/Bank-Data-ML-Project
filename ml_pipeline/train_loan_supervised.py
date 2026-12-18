@@ -1,6 +1,7 @@
 """Offline training and terminal evaluation for the Loan Approval Decision Tree model."""
 
 import argparse
+import json
 from pathlib import Path
 import time
 
@@ -31,6 +32,7 @@ DEFAULT_DATASET_DIRS = [
 ]
 DEFAULT_FILENAME = "loan_data_supervised_approved_train_for_DT.csv"
 MODEL_OUTPUT_PATH = PROJECT_ROOT / "backend" / "saved_models" / "loan_decision_tree_pipeline.joblib"
+METRICS_OUTPUT_PATH = PROJECT_ROOT / "backend" / "saved_models" / "loan_decision_tree_metrics.json"
 
 RANDOM_STATE = 42
 EMP_LENGTH_MAP = {
@@ -250,6 +252,29 @@ def main() -> None:
 
     MODEL_OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(pipeline, MODEL_OUTPUT_PATH)
+
+    metrics_payload = {
+        "dataset_path": str(dataset_path),
+        "train_rows": int(len(X_train)),
+        "test_rows": int(len(X_test)),
+        "train_accuracy": round(float(train_acc), 4),
+        "metrics": {
+            "accuracy": round(float(test_acc), 4),
+            "precision": round(float(prec_approved), 4),
+            "recall": round(float(rec_approved), 4),
+            "specificity": round(float(specificity), 4),
+            "f1_score": round(float(f1_approved), 4),
+        },
+        "confusion_matrix": {
+            "tp": int(tp),
+            "fp": int(fp),
+            "fn": int(fn),
+            "tn": int(tn),
+        },
+    }
+    with open(METRICS_OUTPUT_PATH, "w", encoding="utf-8") as fh:
+        json.dump(metrics_payload, fh, indent=2)
+
     elapsed = time.perf_counter() - start_time
 
     total_rows = len(df)
@@ -326,6 +351,7 @@ def main() -> None:
     print(home_breakdown.to_string())
     print("-" * 72)
     print(f"Saved model      : {MODEL_OUTPUT_PATH}")
+    print(f"Saved metrics    : {METRICS_OUTPUT_PATH}")
     print(f"Elapsed time     : {elapsed:.2f}s")
     print("=" * 72)
 

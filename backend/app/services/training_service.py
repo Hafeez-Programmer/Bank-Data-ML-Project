@@ -15,7 +15,7 @@ from sklearn.cluster import KMeans
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import accuracy_score, silhouette_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier
@@ -37,6 +37,8 @@ from app.services.inference_service import (
     _parse_emp_length,
     _read_clean_csv,
     build_fraud_preprocessor,
+    build_supervised_prediction_summary,
+    build_supervised_preview_rows,
     load_fraud_features,
     model_registry,
     predict_fraud_probs,
@@ -271,6 +273,48 @@ def _train_clustering_from_raw(
     }
 
 
+def _split_supervised_version_fold(
+    df: pd.DataFrame,
+    version: str,
+    test_size: float,
+    has_target: bool,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Select a disjoint test fold for each version (v1, v2, ...) of the same dataset."""
+    try:
+        version_idx = max(0, int(version.lstrip("v")) - 1)
+    except ValueError:
+        version_idx = 0
+
+    n_splits = max(2, int(round(1.0 / test_size)))
+    fold_idx = version_idx % n_splits
+    cycle_idx = version_idx // n_splits
+    split_seed = RANDOM_STATE + cycle_idx
+
+    if len(df) >= n_splits:
+        use_stratified = (
+            has_target
+            and df["approved_status"].nunique() > 1
+            and int(df["approved_status"].value_counts().min()) >= n_splits
+        )
+        splitter = (
+            StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=split_seed)
+            if use_stratified
+            else KFold(n_splits=n_splits, shuffle=True, random_state=split_seed)
+        )
+        splits = list(splitter.split(df, df["approved_status"] if use_stratified else None))
+        train_idx, test_idx = splits[fold_idx]
+        return df.iloc[train_idx].copy(), df.iloc[test_idx].copy()
+
+    stratify_arg = (
+        df["approved_status"]
+        if has_target and df["approved_status"].nunique() > 1
+        else None
+    )
+    return train_test_split(
+        df, test_size=test_size, random_state=RANDOM_STATE + version_idx, stratify=stratify_arg
+    )
+
+
 def _train_supervised_from_raw(
     df_raw: pd.DataFrame,
     version: str,
@@ -278,8 +322,8 @@ def _train_supervised_from_raw(
     test_size: float,
     start: float,
 ) -> dict[str, Any]:
-    required = {"home_ownership", "loan_amnt", "int_rate", "annual_inc", "term", "emp_length", "approved_status"}
-    missing = required - set(df_raw.columns)
+    required_features = {"home_ownership", "loan_amnt", "int_rate", "annual_inc", "term", "emp_length"}
+    missing = required_features - set(df_raw.columns)
     if missing:
         raise HTTPException(
             status_code=400,
@@ -290,18 +334,30 @@ def _train_supervised_from_raw(
     df["home_ownership"] = df["home_ownership"].astype(str).str.strip().str.upper()
     df["term_months"] = df["term"].astype(str).str.extract(r"(\d+)")[0].astype(float)
     df["emp_length_years"] = _parse_emp_length(df["emp_length"])
-    for col in ("loan_amnt", "int_rate", "annual_inc", "approved_status"):
+    for col in ("loan_amnt", "int_rate", "annual_inc"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=["approved_status"]).copy()
-    df["approved_status"] = df["approved_status"].astype(int)
+
+    has_target = "approved_status" in df.columns
+    if has_target:
+        df["approved_status"] = pd.to_numeric(df["approved_status"], errors="coerce")
+        df = df.dropna(subset=["approved_status"]).copy()
+        df["approved_status"] = df["approved_status"].astype(int)
 
     if len(df) < 10:
-        raise HTTPException(status_code=400, detail="Need at least 10 valid rows to split and train.")
+        raise HTTPException(status_code=400, detail="Need at least 10 valid rows to split and process.")
 
-    stratify_arg = df["approved_status"] if df["approved_status"].nunique() > 1 else None
-    train_df, test_df = train_test_split(
-        df, test_size=test_size, random_state=RANDOM_STATE, stratify=stratify_arg
-    )
+    feature_cols = ["emp_length_years", "annual_inc", "loan_amnt", "int_rate", "term_months", "home_ownership"]
+
+    if not has_target:
+        if model_registry.dt_pipeline is None and MODEL_PATHS["loan_supervised"].exists():
+            model_registry.dt_pipeline = joblib.load(MODEL_PATHS["loan_supervised"])
+        if model_registry.dt_pipeline is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing 'approved_status' column and no saved Decision Tree model exists yet to run inference.",
+            )
+
+    train_df, test_df = _split_supervised_version_fold(df, version, test_size, has_target)
 
     TRAIN_DATA_DIR.mkdir(parents=True, exist_ok=True)
     TEST_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -310,54 +366,72 @@ def _train_supervised_from_raw(
     train_df.to_csv(TRAIN_DATA_DIR / train_file, index=False)
     test_df.to_csv(TEST_DATA_DIR / test_file, index=False)
 
-    feature_cols = ["emp_length_years", "annual_inc", "loan_amnt", "int_rate", "term_months", "home_ownership"]
-    numeric_features = ["emp_length_years", "annual_inc", "loan_amnt", "int_rate", "term_months"]
-    categorical_features = ["home_ownership"]
+    if has_target:
+        numeric_features = ["emp_length_years", "annual_inc", "loan_amnt", "int_rate", "term_months"]
+        categorical_features = ["home_ownership"]
 
-    preprocessor = ColumnTransformer(
-        transformers=[
-            ("num", Pipeline([("imputer", SimpleImputer(strategy="median"))]), numeric_features),
-            ("cat", Pipeline([("imputer", SimpleImputer(strategy="most_frequent")), ("onehot", OneHotEncoder(handle_unknown="ignore"))]), categorical_features),
-        ]
-    )
-    pipeline = Pipeline(
-        [
-            ("preprocessor", preprocessor),
-            ("classifier", DecisionTreeClassifier(max_depth=15, min_samples_leaf=20, random_state=RANDOM_STATE)),
-        ]
-    )
+        preprocessor = ColumnTransformer(
+            transformers=[
+                ("num", Pipeline([("imputer", SimpleImputer(strategy="median"))]), numeric_features),
+                ("cat", Pipeline([("imputer", SimpleImputer(strategy="most_frequent")), ("onehot", OneHotEncoder(handle_unknown="ignore"))]), categorical_features),
+            ]
+        )
+        pipeline = Pipeline(
+            [
+                ("preprocessor", preprocessor),
+                ("classifier", DecisionTreeClassifier(max_depth=15, min_samples_leaf=20, random_state=RANDOM_STATE)),
+            ]
+        )
 
-    X_train, y_train = train_df[feature_cols], train_df["approved_status"].to_numpy()
-    X_test, y_test = test_df[feature_cols], test_df["approved_status"].to_numpy()
-    pipeline.fit(X_train, y_train)
+        X_train, y_train = train_df[feature_cols], train_df["approved_status"].to_numpy()
+        X_test, y_test = test_df[feature_cols], test_df["approved_status"].to_numpy()
+        pipeline.fit(X_train, y_train)
 
-    train_acc = round(float(accuracy_score(y_train, pipeline.predict(X_train))), 4)
-    y_test_pred = pipeline.predict(X_test)
-    y_test_prob = pipeline.predict_proba(X_test)[:, 1]
-    metrics, matrix = compute_binary_metrics(y_test, y_test_pred)
+        train_acc = round(float(accuracy_score(y_train, pipeline.predict(X_train))), 4)
+        y_test_pred = pipeline.predict(X_test)
+        y_test_prob = pipeline.predict_proba(X_test)[:, 1]
+        metrics, matrix = compute_binary_metrics(y_test, y_test_pred)
+        metrics_source = "uploaded_csv"
 
-    SAVED_MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    joblib.dump(pipeline, MODEL_PATHS["loan_supervised"])
-    model_registry.dt_pipeline = pipeline
+        SAVED_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        joblib.dump(pipeline, MODEL_PATHS["loan_supervised"])
+        with open(MODEL_PATHS["loan_supervised_metrics"], "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "dataset_path": raw_name,
+                    "train_rows": int(len(train_df)),
+                    "test_rows": int(len(test_df)),
+                    "train_accuracy": train_acc,
+                    "metrics": metrics,
+                    "confusion_matrix": matrix,
+                },
+                fh,
+                indent=2,
+            )
+        model_registry.dt_pipeline = pipeline
+    else:
+        pipeline = model_registry.dt_pipeline
+        X_test = test_df[feature_cols]
+        y_test = None
+        y_test_pred = pipeline.predict(X_test)
+        y_test_prob = pipeline.predict_proba(X_test)[:, 1]
+
+        train_acc, metrics, matrix, metrics_source = None, None, None, None
+        metrics_path = MODEL_PATHS["loan_supervised_metrics"]
+        if metrics_path.exists():
+            try:
+                with open(metrics_path, "r", encoding="utf-8") as fh:
+                    saved = json.load(fh)
+                train_acc = saved.get("train_accuracy")
+                metrics = saved.get("metrics")
+                matrix = saved.get("confusion_matrix")
+                metrics_source = "saved_training_benchmark"
+            except Exception:
+                pass
 
     total_test = len(test_df)
-    preview_rows = []
-    for idx in range(min(50, total_test)):
-        r = test_df.iloc[idx]
-        pred_val = int(y_test_pred[idx])
-        prob_val = float(y_test_prob[idx])
-        conf = prob_val if pred_val == 1 else 1.0 - prob_val
-        amt = r["loan_amnt"]
-        preview_rows.append(
-            {
-                "row_id": idx + 1,
-                "actual": int(y_test[idx]),
-                "predicted": pred_val,
-                "label": "Approved" if pred_val == 1 else "Non-Approved",
-                "confidence": round(conf, 2),
-                "amount": f"${amt:,.0f}" if pd.notna(amt) else "N/A",
-            }
-        )
+    preview_rows = build_supervised_preview_rows(test_df, y_test_pred, y_test_prob, y_actual=y_test)
+    prediction_summary = build_supervised_prediction_summary(test_df, y_test_pred, y_test_prob)
 
     return {
         "dataset_name": "loan_data_supervised",
@@ -373,6 +447,8 @@ def _train_supervised_from_raw(
         "train_rows": int(len(train_df)),
         "test_rows": int(total_test),
         "train_accuracy": train_acc,
+        "metrics_source": metrics_source,
+        "prediction_summary": prediction_summary,
         "summary": {
             "total_test_records": int(total_test),
             "feature_count": len(feature_cols),

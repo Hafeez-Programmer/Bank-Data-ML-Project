@@ -1,6 +1,7 @@
 """Model loading and CSV inference service for all 3 IDS ML pipelines."""
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -73,6 +74,116 @@ def _parse_emp_length(series: pd.Series) -> pd.Series:
         extracted = cleaned[missing_mask].str.extract(r"(\d+)")[0].astype(float)
         mapped = mapped.where(~missing_mask, extracted)
     return mapped
+
+
+def build_supervised_prediction_summary(
+    df: pd.DataFrame, y_pred: np.ndarray, y_prob: np.ndarray
+) -> dict[str, Any]:
+    """Compute live approval distribution, confidence tiers, and ownership breakdown."""
+    total = int(len(df))
+    pred_arr = np.asarray(y_pred, dtype=int)
+    prob_arr = np.asarray(y_prob, dtype=float)
+    approved_mask = pred_arr == 1
+    approved_count = int(approved_mask.sum())
+    non_approved_count = total - approved_count
+
+    confidences = np.where(approved_mask, prob_arr, 1.0 - prob_arr)
+    avg_confidence = float(np.mean(confidences)) if total > 0 else 0.0
+    high_conf = int((confidences >= 0.90).sum())
+    med_conf = int(((confidences >= 0.70) & (confidences < 0.90)).sum())
+    low_conf = int((confidences < 0.70).sum())
+
+    amounts = pd.to_numeric(df["loan_amnt"], errors="coerce").to_numpy()
+    approved_amounts = amounts[approved_mask]
+    non_approved_amounts = amounts[~approved_mask]
+
+    avg_approved = (
+        float(np.nanmean(approved_amounts)) if np.isfinite(approved_amounts).any() else 0.0
+    )
+    avg_non_approved = (
+        float(np.nanmean(non_approved_amounts))
+        if np.isfinite(non_approved_amounts).any()
+        else 0.0
+    )
+    total_approved_amt = (
+        float(np.nansum(approved_amounts)) if np.isfinite(approved_amounts).any() else 0.0
+    )
+
+    by_home_ownership: list[dict[str, Any]] = []
+    if total > 0 and "home_ownership" in df.columns:
+        ownership_df = pd.DataFrame(
+            {
+                "home_ownership": df["home_ownership"].astype(str).to_numpy(),
+                "predicted": pred_arr,
+            }
+        )
+        grouped = (
+            ownership_df.groupby("home_ownership", observed=False)["predicted"]
+            .agg(total_count="size", approved_count="sum")
+            .reset_index()
+            .sort_values("total_count", ascending=False)
+        )
+        for row in grouped.itertuples(index=False):
+            t_cnt = int(row.total_count)
+            a_cnt = int(row.approved_count)
+            by_home_ownership.append(
+                {
+                    "home_ownership": str(row.home_ownership),
+                    "total_count": t_cnt,
+                    "approved_count": a_cnt,
+                    "non_approved_count": t_cnt - a_cnt,
+                    "approval_rate": round((a_cnt / t_cnt) * 100, 1) if t_cnt > 0 else 0.0,
+                }
+            )
+
+    pct = lambda n: round((n / total) * 100, 1) if total > 0 else 0.0
+    return {
+        "total_records": total,
+        "approved_count": approved_count,
+        "approved_pct": pct(approved_count),
+        "non_approved_count": non_approved_count,
+        "non_approved_pct": pct(non_approved_count),
+        "avg_confidence": round(avg_confidence, 4),
+        "avg_approved_loan_amount": round(avg_approved, 2),
+        "avg_non_approved_loan_amount": round(avg_non_approved, 2),
+        "total_approved_loan_amount": round(total_approved_amt, 2),
+        "high_confidence_count": high_conf,
+        "high_confidence_pct": pct(high_conf),
+        "medium_confidence_count": med_conf,
+        "medium_confidence_pct": pct(med_conf),
+        "low_confidence_count": low_conf,
+        "low_confidence_pct": pct(low_conf),
+        "by_home_ownership": by_home_ownership,
+    }
+
+
+def build_supervised_preview_rows(
+    df: pd.DataFrame,
+    y_pred: np.ndarray,
+    y_prob: np.ndarray,
+    y_actual: np.ndarray | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Build row-level preview objects for the supervised loan classification table."""
+    total = int(len(df))
+    rows: list[dict[str, Any]] = []
+    for idx in range(min(limit, total)):
+        r = df.iloc[idx]
+        pred_val = int(y_pred[idx])
+        prob_val = float(y_prob[idx])
+        conf = prob_val if pred_val == 1 else 1.0 - prob_val
+        amt = r["loan_amnt"]
+        rows.append(
+            {
+                "row_id": idx + 1,
+                "actual": int(y_actual[idx]) if y_actual is not None else None,
+                "predicted": pred_val,
+                "label": "Approved" if pred_val == 1 else "Non-Approved",
+                "confidence": round(conf, 2),
+                "amount": f"${amt:,.0f}" if pd.notna(amt) else "N/A",
+            }
+        )
+    return rows
 
 
 class ModelRegistry:
@@ -266,6 +377,9 @@ class ModelRegistry:
         }
 
     def evaluate_supervised(self, file_bytes: bytes, filename: str) -> dict[str, Any]:
+        if self.dt_pipeline is None and MODEL_PATHS["loan_supervised"].exists():
+            self.dt_pipeline = joblib.load(MODEL_PATHS["loan_supervised"])
+
         if self.dt_pipeline is None:
             raise HTTPException(
                 status_code=503,
@@ -307,30 +421,36 @@ class ModelRegistry:
         y_pred = self.dt_pipeline.predict(X)
         y_prob = self.dt_pipeline.predict_proba(X)[:, 1]
 
-        metrics, matrix = (
-            compute_binary_metrics(df["approved_status"].to_numpy(), y_pred)
-            if has_target
-            else (None, None)
-        )
+        train_accuracy = None
+        metrics_source = None
+        if has_target:
+            metrics, matrix = compute_binary_metrics(df["approved_status"].to_numpy(), y_pred)
+            metrics_source = "uploaded_csv"
+        else:
+            metrics, matrix = None, None
+            metrics_path = MODEL_PATHS["loan_supervised_metrics"]
+            if metrics_path.exists():
+                try:
+                    with open(metrics_path, "r", encoding="utf-8") as fh:
+                        saved = json.load(fh)
+                    train_accuracy = saved.get("train_accuracy")
+                    metrics = saved.get("metrics")
+                    matrix = saved.get("confusion_matrix")
+                    metrics_source = "saved_training_benchmark"
+                except Exception:
+                    pass
+
+        if train_accuracy is None and MODEL_PATHS["loan_supervised_metrics"].exists():
+            try:
+                with open(MODEL_PATHS["loan_supervised_metrics"], "r", encoding="utf-8") as fh:
+                    train_accuracy = json.load(fh).get("train_accuracy")
+            except Exception:
+                pass
 
         total_rows = len(df)
-        preview_rows = []
-        for idx in range(min(50, total_rows)):
-            r = df.iloc[idx]
-            pred_val = int(y_pred[idx])
-            prob_val = float(y_prob[idx])
-            conf = prob_val if pred_val == 1 else 1.0 - prob_val
-            amt = r["loan_amnt"]
-            preview_rows.append(
-                {
-                    "row_id": idx + 1,
-                    "actual": int(r["approved_status"]) if has_target else None,
-                    "predicted": pred_val,
-                    "label": "Approved" if pred_val == 1 else "Non-Approved",
-                    "confidence": round(conf, 2),
-                    "amount": f"${amt:,.0f}" if pd.notna(amt) else "N/A",
-                }
-            )
+        y_actual = df["approved_status"].to_numpy() if has_target else None
+        preview_rows = build_supervised_preview_rows(df, y_pred, y_prob, y_actual=y_actual)
+        prediction_summary = build_supervised_prediction_summary(df, y_pred, y_prob)
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
         return {
@@ -339,7 +459,9 @@ class ModelRegistry:
             "task_type": "classification",
             "evaluated_file": filename,
             "is_simulated": False,
-            "train_accuracy": 0.9906,
+            "train_accuracy": train_accuracy,
+            "metrics_source": metrics_source,
+            "prediction_summary": prediction_summary,
             "summary": {
                 "total_test_records": total_rows,
                 "feature_count": len(feature_cols),

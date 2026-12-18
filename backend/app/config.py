@@ -13,6 +13,7 @@ VERSION_HISTORY_PATH = SAVED_MODELS_DIR / "version_history.json"
 MODEL_PATHS = {
     "loan_clustering": SAVED_MODELS_DIR / "loan_kmeans_pipeline.joblib",
     "loan_supervised": SAVED_MODELS_DIR / "loan_decision_tree_pipeline.joblib",
+    "loan_supervised_metrics": SAVED_MODELS_DIR / "loan_decision_tree_metrics.json",
     "fraud_cnn": SAVED_MODELS_DIR / "fraud_cnn_model.pt",
     "fraud_cnn_preprocessor": SAVED_MODELS_DIR / "fraud_cnn_preprocessor.joblib",
     "fraud_cnn_metrics": SAVED_MODELS_DIR / "fraud_cnn_metrics.json",

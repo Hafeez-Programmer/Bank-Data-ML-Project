@@ -30,6 +30,33 @@ class ConfusionMatrixData(BaseModel):
     tn: int
 
 
+class HomeOwnershipBreakdown(BaseModel):
+    home_ownership: str
+    total_count: int
+    approved_count: int
+    non_approved_count: int
+    approval_rate: float
+
+
+class PredictionSummary(BaseModel):
+    total_records: int
+    approved_count: int
+    approved_pct: float
+    non_approved_count: int
+    non_approved_pct: float
+    avg_confidence: float
+    avg_approved_loan_amount: float
+    avg_non_approved_loan_amount: float
+    total_approved_loan_amount: float
+    high_confidence_count: int = 0
+    high_confidence_pct: float = 0.0
+    medium_confidence_count: int = 0
+    medium_confidence_pct: float = 0.0
+    low_confidence_count: int = 0
+    low_confidence_pct: float = 0.0
+    by_home_ownership: list[HomeOwnershipBreakdown] = []
+
+
 class ClusterCountItem(BaseModel):
     cluster: str
     label: str
@@ -57,6 +84,8 @@ class EvaluationResponse(BaseModel):
     summary: SummaryInfo
     metrics: Optional[ClassificationMetrics] = None
     confusion_matrix: Optional[ConfusionMatrixData] = None
+    metrics_source: Optional[str] = None
+    prediction_summary: Optional[PredictionSummary] = None
     silhouette_score: Optional[float] = None
     flagged_pending_installments_2yr: Optional[int] = None
     cluster_counts: Optional[list[ClusterCountItem]] = None

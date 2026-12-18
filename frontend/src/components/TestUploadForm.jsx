@@ -1,11 +1,12 @@
 import React, { useRef, useState } from 'react';
-import { UploadCloud, FileSpreadsheet, Play, Loader2, X, Trash2, PlusCircle } from 'lucide-react';
+import { UploadCloud, FileSpreadsheet, Play, Loader2, X, Trash2, PlusCircle, Sparkles } from 'lucide-react';
 import { DATASET_CONFIGS } from '../api/mlApiClient';
 
 export default function TestUploadForm({
   selectedDatasetId,
   onDatasetChange,
   onRunTraining,
+  onRunPrediction,
   onClearUploadedData,
   hasTrainedVersion,
   nextVersionLabel,
@@ -57,6 +58,20 @@ export default function TestUploadForm({
     }
     setFileError('');
     const ok = await onRunTraining(selectedDatasetId, selectedFile);
+    if (ok) {
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handlePredictOnly = async () => {
+    if (!selectedFile) {
+      setFileError('Please select or drop a .csv file before running prediction.');
+      return;
+    }
+    if (!onRunPrediction) return;
+    setFileError('');
+    const ok = await onRunPrediction(selectedDatasetId, selectedFile);
     if (ok) {
       setSelectedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -225,6 +240,18 @@ export default function TestUploadForm({
               >
                 <Trash2 size={16} />
                 <span>Delete Selected File</span>
+              </button>
+            )}
+            {selectedDatasetId === 'loan_data_supervised' && (
+              <button
+                type="button"
+                className="secondary-btn"
+                disabled={isLoading}
+                onClick={handlePredictOnly}
+                title="Run inference with the already-trained Decision Tree model (no approved_status column required)"
+              >
+                <Sparkles size={16} />
+                <span>Predict Only (Saved Model)</span>
               </button>
             )}
             <button
